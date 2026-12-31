@@ -244,7 +244,10 @@ async fn ingestion() {
     let (f, g) = tokio::join!(expect(submit(), 201), expect(submit(), 201));
     assert_eq!(f, g);
     let flow = f["id"].as_str().unwrap();
-    expect(post(writer, "createWorkflow", "", rule.clone()), 409).await;
+    assert_eq!(
+        expect(post(writer, "createWorkflow", "", rule.clone()), 409).await["code"],
+        "PLAN_STALE"
+    );
     for _ in 0..30 {
         if call(writer, "listRows", saved)
             .send()
@@ -281,29 +284,107 @@ async fn ingestion() {
     statuses.sort();
     assert_eq!(statuses, [200, 409]);
     assert_eq!(
+        expect(edit("stale"), 409).await["code"],
+        "REVISION_CONFLICT"
+    );
+    assert_eq!(
         expect(call(writer, "getDashboard", bid), 200).await["revision"],
         2
     );
-    let plan = expect(
-        post(
-            writer,
-            "createPlan",
-            "",
-            json!({"intent":fulling_plans::WRITE,"resource_ids":[did,rid]}),
-        ),
-        201,
+    let pool = sqlx::PgPool::connect(&env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    fulling_api::check_runtime(&pool).await.unwrap();
+    let owner = sqlx::PgPool::connect_with(
+        sqlx::postgres::PgConnectOptions::new()
+            .socket(&socket)
+            .port(55228)
+            .database("postgres")
+            .username("owner"),
     )
-    .await;
-    let pid = plan["id"].as_str().unwrap();
-    let mut run = json!({"plan_id":pid,"digest":plan["digest"]});
-    expect(post(writer, "runPlan", "", run.clone()), 403).await;
-    expect(post(writer, "approvePlan", "", run.clone()), 403).await;
-    expect(call(manager, "getPlan", pid), 200).await;
-    expect(post(manager, "approvePlan", "", run.clone()), 201).await;
-    run["approval_id"] = expect(call(writer, "getPlan", pid), 200).await["approval_id"].clone();
-    let analysis = wait(expect(post(writer, "runPlan", "", run.clone()), 202).await).await;
-    assert_eq!(analysis["state"], "succeeded", "{analysis}");
-    expect(post(writer, "runPlan", "", run), 409).await;
+    .await
+    .unwrap();
+    let mut runs = vec![];
+    for _ in 0..3 {
+        let plan = expect(
+            post(
+                writer,
+                "createPlan",
+                "",
+                json!({"intent":fulling_plans::WRITE,"resource_ids":[did,rid]}),
+            ),
+            201,
+        )
+        .await;
+        let pid = plan["id"].as_str().unwrap();
+        let mut run = json!({"plan_id":pid,"digest":plan["digest"]});
+        expect(post(writer, "runPlan", "", run.clone()), 403).await;
+        expect(post(writer, "approvePlan", "", run.clone()), 403).await;
+        expect(call(manager, "getPlan", pid), 200).await;
+        expect(post(manager, "approvePlan", "", run.clone()), 201).await;
+        run["approval_id"] = expect(call(writer, "getPlan", pid), 200).await["approval_id"].clone();
+        runs.push(run);
+    }
+    let submit = |i: usize, k: &str| {
+        call(writer, "runPlan", "")
+            .header("Idempotency-Key", k)
+            .json(&runs[i])
+    };
+    let mut gate = fulling_jobs::begin(&pool, "tenant_a").await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('tenant_a',206))")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(
+        expect(submit(0, "race-a"), 202),
+        expect(submit(1, "race-b"), 202)
+    );
+    gate.commit().await.unwrap();
+    let (a, b) = tokio::join!(wait(a), wait(b));
+    let (analysis, loser, i, key) = if a["state"] == "succeeded" {
+        (a, b, 0, "race-a")
+    } else {
+        (b, a, 1, "race-b")
+    };
+    assert_eq!(analysis["state"], "succeeded");
+    assert_eq!(loser["error"]["code"], "PLAN_CONFLICT");
+    let inspect = || async {
+        let mut tx = fulling_jobs::begin(&owner, "tenant_a").await.unwrap();
+        let state: Value = sqlx::query_scalar(
+            "SELECT jsonb_build_array(
+            (SELECT count(*) FROM fj_jobs WHERE tenant='tenant_a' AND input->>'worker'='plans'),
+            (SELECT count(*) FROM fj_requests WHERE tenant='tenant_a' AND path='/runs'),
+            (SELECT count(*) FROM fp_history WHERE tenant='tenant_a'),
+            (SELECT count(*) FROM fj_versions WHERE tenant='tenant_a'),
+            (SELECT count(*) FROM fj_rows WHERE tenant='tenant_a'),
+            (SELECT version FROM fp_targets WHERE resource=$1 AND id='Synthetic'),
+            (SELECT region FROM fp_targets WHERE resource=$1 AND id='Synthetic'),
+            (SELECT body->'used' FROM fp_plans WHERE id=$2))",
+        )
+        .bind(did)
+        .bind(runs[2]["plan_id"].as_str().unwrap())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        state
+    };
+    let before = inspect().await;
+    assert_eq!(before, json!([3, 5, 1, 3, 7, 2, "west", null]));
+    let stale = expect(submit(2, "first-stale"), 409).await;
+    assert_eq!(stale["code"], "CAS_CONFLICT");
+    assert_eq!(stale["retryable"], false);
+    assert_eq!(expect(submit(i, key), 202).await["id"], analysis["id"]);
+    assert_eq!(
+        expect(submit(2, key), 409).await["code"],
+        "IDEMPOTENCY_CONFLICT"
+    );
+    assert_eq!(expect(submit(i, "other"), 409).await["code"], "PLAN_STALE");
+    assert_eq!(inspect().await, before);
+    let mut audit = fulling_jobs::begin(&owner, "tenant_a").await.unwrap();
+    let denied:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM auth_audit WHERE request_id=$1 AND operation='Queue' AND outcome='Stale')").bind(Uuid::parse_str(stale["request_id"].as_str().unwrap()).unwrap()).fetch_one(&mut *audit).await.unwrap();
+    assert!(denied);
+    audit.commit().await.unwrap();
     let ds = analysis["result"]["dataset_id"].as_str().unwrap();
     let rows = expect(call(writer, "listRows", ds), 200).await;
     assert_eq!(rows["items"][0]["amount"], "123.45");
@@ -313,10 +394,6 @@ async fn ingestion() {
         expect(call(writer, "getEvidence", page), 200).await["locator"]["page"],
         1
     );
-    let pool = sqlx::PgPool::connect(&env::var("DATABASE_URL").unwrap())
-        .await
-        .unwrap();
-    fulling_api::check_runtime(&pool).await.unwrap();
     let auth = fulling_auth::Auth::new(pool.clone(), "local-test", "local-api").unwrap();
     let who = auth
         .authenticate(&format!("Bearer {writer}"), Uuid::new_v4())
@@ -402,15 +479,6 @@ async fn ingestion() {
     fs::rename(objects.with_extension("held"), objects).unwrap();
     assert_eq!(failed["state"], "failed");
     assert_eq!(failed["error"]["retryable"], true);
-    let owner = sqlx::PgPool::connect_with(
-        sqlx::postgres::PgConnectOptions::new()
-            .socket(&socket)
-            .port(55228)
-            .database("postgres")
-            .username("owner"),
-    )
-    .await
-    .unwrap();
     // Advance the synthetic upstream watermark. Re-import via the normal
     // HTTPS job path, then advance only the fixture's due clock.
     for (region, expected) in [("east", "east"), ("", "east")] {
@@ -524,6 +592,7 @@ async fn ingestion() {
         204,
     )
     .await;
+    expect(submit(i, key), 401).await;
     expect(call(writer, "getResource", rid), 401).await;
     expect(call(writer, "listRows", ds), 401).await;
     expect(call(writer, "getEvidence", page), 401).await;

@@ -16,6 +16,8 @@ pub enum Error {
     Invalid,
     Denied,
     Conflict,
+    IdempotencyConflict,
+    TargetChanged,
     Expired,
     Unresolved,
     Budget,
@@ -41,7 +43,7 @@ impl From<jobs::Error> for Error {
         match e {
             jobs::Error::Storage(_) => Self::Storage,
             jobs::Error::LostLease => Self::Lease,
-            jobs::Error::Conflict => Self::Conflict,
+            jobs::Error::Conflict => Self::IdempotencyConflict,
             _ => Self::Invalid,
         }
     }
@@ -440,7 +442,7 @@ async fn key(
     .bind(d)
     .fetch_optional(&mut **tx)
     .await?
-    .ok_or(Error::Conflict)?;
+    .ok_or(Error::IdempotencyConflict)?;
     Ok((old, false))
 }
 async fn load(tx: &mut Tx<'_>, tenant: &str, id: &str) -> Result<Plan> {
@@ -907,12 +909,34 @@ impl Service<'_> {
             return Err(Error::Denied);
         }
         let (a, s) = self.analyze(tx, who, &mut p).await?;
-        p.check(&r.digest, &a)?;
         self.verify(tx, who.tenant(), &p, &s).await?;
+        // The plan row is locked. Check the actor's existing request before
+        // testing the target, which the original execution may have changed.
+        // enqueue still arbitrates concurrent submissions across plans.
+        let body = serde_json::to_vec(r).map_err(|_| Error::Invalid)?;
+        let registered: Option<(String, Vec<u8>)> = sqlx::query_as(
+            "SELECT operation,digest FROM fj_requests WHERE tenant=$1 AND actor=$2
+             AND method='POST' AND path='/runs' AND key=$3",
+        )
+        .bind(who.tenant())
+        .bind(who.principal())
+        .bind(k)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some((_, digest)) = &registered {
+            if *digest != Sha256::digest(&body).to_vec() {
+                return Err(Error::IdempotencyConflict);
+            }
+        }
+        p.check(&r.digest, &a)?;
         if !p.ready(&a) || r.approval_id.as_ref() != (a.high || p.write).then_some(&p.ticket) {
             return Err(Error::Denied);
         }
-        if p.used.is_none() {
+        if let Some(used) = &p.used {
+            if registered.as_ref().map(|(id, _)| id) != Some(used) {
+                return Err(Error::Conflict);
+            }
+        } else {
             check_targets(tx, who.tenant(), &p, &a).await?;
         }
         let grant = jobs::Grant {
@@ -925,7 +949,7 @@ impl Service<'_> {
             tx,
             &grant,
             k,
-            &serde_json::to_vec(r).map_err(|_| Error::Invalid)?,
+            &body,
             if a.high {
                 jobs::Tier::Batch
             } else {
@@ -949,7 +973,7 @@ impl Service<'_> {
 }
 async fn check_targets(tx: &mut Tx<'_>, tenant: &str, p: &Plan, a: &Analysis) -> Result<()> {
     for (id, t, _) in &a.patches {
-        sqlx::query("SELECT version FROM fp_targets WHERE tenant=$1 AND resource=$2 AND id=$3 AND version=$4 AND region IS NOT DISTINCT FROM $5 FOR SHARE").bind(tenant).bind(&p.resources[0]).bind(id).bind(t.version).bind(&t.region).fetch_optional(&mut **tx).await?.ok_or(Error::Conflict)?;
+        sqlx::query("SELECT version FROM fp_targets WHERE tenant=$1 AND resource=$2 AND id=$3 AND version=$4 AND region IS NOT DISTINCT FROM $5 FOR SHARE").bind(tenant).bind(&p.resources[0]).bind(id).bind(t.version).bind(&t.region).fetch_optional(&mut **tx).await?.ok_or(Error::TargetChanged)?;
     }
     Ok(())
 }
