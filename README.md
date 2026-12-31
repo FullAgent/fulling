@@ -1,103 +1,53 @@
 # Fulling
 
-Fulling is building dedicated AI workspaces: persistent environments that combine
-skills, files, memory, scripts, and runtime. The current v3 foundation provides
-the identity and Kubernetes credential boundary required for that product model.
+**Fulling is an AI-native data agent for documents and relational data.**
+The goal is to let people describe a data task in plain language, inspect how
+the result was calculated, and turn it into a dashboard or a recurring workflow.
 
-## Current Foundation
+> **Refactor in progress.** This repository currently runs the v3 Next.js
+> application. The Rust data agent described below is the target architecture.
+> Read the [design proposal (中文)](docs/data-agent.md) or
+> [run the current application](#run-the-current-application).
 
-- GitHub-only sign-in through Better Auth
-- PostgreSQL-backed users, provider accounts, and sessions
-- a protected application workspace entry
-- one plaintext kubeconfig per user
-- authenticated kubeconfig validation through Kubernetes `SelfSubjectReview`
-- a user-scoped Kubernetes client boundary
+## From contracts to a dashboard
 
-The repository intentionally contains no compatibility layer for the previous
-product model or authentication system.
+> Which contracts expire next quarter? Match them to customer accounts,
+> show renewal value by region, and refresh the dashboard every Monday.
 
-Read [docs/architecture.md](./docs/architecture.md) for the target Workspace model.
-The user-level kubeconfig in this foundation is not the final Workspace Runtime
-ownership model.
+This is the first end-to-end workflow we want to support.
 
-## Requirements
+1. **Understand the documents.** Extract dates, amounts and customer identifiers
+   from contracts. Keep a link from each value to the original page or cell.
+2. **Connect the records.** Match contracts to customers in PostgreSQL. Set aside
+   ambiguous matches for review so they cannot silently inflate the totals.
+3. **Compute the result.** Apply the company's fiscal calendar, group by region
+   and currency, and let the user inspect the rows behind each number.
+4. **Save the work.** Keep the transformation and dashboard definitions together.
+   Recheck access on every refresh and whenever someone opens a shared view.
 
-- Node.js 24, including its bundled npm 11
+## Design choices
 
-The public application does not require PostgreSQL or an OAuth provider. The
-legacy authenticated workspace additionally requires PostgreSQL and a GitHub
-OAuth App.
+| Area | Direction |
+| --- | --- |
+| Document understanding | One model-driven pipeline. In-house Rust adapters help models access content and locate evidence. |
+| Retrieval | Combine semantic search with exact identifiers, full text and SQL filters. |
+| Execution | Models propose typed operations. Rust validates them and runs computations in Rust or PostgreSQL. |
+| Access | Grant read, write and manage independently, each with its own resource and data scope. |
+| Storage | Keep originals and artifacts in object storage. Keep relational data, metadata, policies and indexes in PostgreSQL. |
+| Inference | Route all inference through approved third-party APIs, including vision, embeddings and reranking. |
 
-Configure the GitHub OAuth callback as:
+## Run the current application
 
-```text
-${BETTER_AUTH_URL}/api/auth/callback/github
-```
+Use Node.js 24.18+ and npm 11. The public app starts with sign-in disabled.
 
-## Local Development
-
-```bash
+```sh
 npm ci
 npm run dev
 ```
 
-This starts the public application with sign-in disabled. To exercise the legacy
-authenticated workspace instead:
+Open [localhost:3000](http://localhost:3000). The authenticated v3 workspace
+requires PostgreSQL and GitHub OAuth. **It stores kubeconfigs in plaintext.**
+Review the [setup and credential boundary](docs/v3-development.md) before
+configuring credentials.
 
-```bash
-cp .env.template .env.local
-# Fill in the database, Better Auth, and GitHub values.
-npm run prisma:migrate
-npm run dev
-```
-
-Open [http://localhost:3000](http://localhost:3000).
-
-This release uses a new baseline schema. Run it against a new database or an
-explicitly reset database; it does not migrate v2 data.
-
-## Commands
-
-```bash
-npm run dev              # Start the development server
-npm run build            # Generate Prisma client and build
-npm run lint             # Run ESLint
-npm test                 # Run Vitest
-npm run test:e2e         # Run Playwright
-npm run prisma:format    # Format the Prisma schema
-npm run prisma:validate  # Validate the Prisma schema
-npm run prisma:migrate   # Deploy the baseline migration
-```
-
-## Credential Boundary
-
-Kubeconfigs are stored as plaintext in PostgreSQL. Database read access grants
-access to users' Kubernetes credentials. Browser-facing APIs never return saved
-content, and logs must not contain tokens, keys, certificates, or kubeconfig
-content.
-
-Validation rejects executable credential plugins, auth-provider plugins, local
-file credential fields, proxy configuration, non-HTTPS API servers, redirects,
-and anonymous identities. Authenticated users may still configure an HTTPS API
-server on any network address. This authenticated outbound-request/SSRF boundary
-is an explicit deployment decision.
-
-## Deployment Reset
-
-Before replacing a v2 deployment, follow
-[docs/v2-resource-inventory.md](./docs/v2-resource-inventory.md). Resetting the
-Fulling database does not delete Kubernetes resources created by v2.
-
-Use [docs/github-oauth-verification.md](./docs/github-oauth-verification.md) to
-verify a real OAuth application before release.
-
-## Vercel Deployment
-
-Fulling can use Vercel's native Next.js deployment without a `vercel.json` file.
-The public application builds and starts without environment variables. The
-current GitHub sign-in, database-backed workspace, and kubeconfig flows remain
-disabled until their complete legacy configuration is present.
-
-Follow [docs/vercel-deployment.md](./docs/vercel-deployment.md) for the complete
-project setup, zero-configuration behavior, verification steps, and rollback
-procedure.
+[Contributing](CONTRIBUTING.md) · [v3 architecture](docs/architecture.md) · [MIT license](LICENSE)
