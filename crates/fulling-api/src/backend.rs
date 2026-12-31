@@ -109,6 +109,21 @@ impl Authorizer for Backend {
         let mut tx = jobs::begin(&self.pool, who.tenant()).await?;
         let scopes:Vec<(String,bool)>=sqlx::query_as("SELECT resource_id,bool_or(delegable) FROM auth_policies WHERE tenant_id=$1 AND principal_id=$2 AND (expires_at IS NULL OR expires_at>clock_timestamp()) GROUP BY resource_id ORDER BY resource_id").bind(who.tenant()).bind(who.principal()).fetch_all(&mut *tx).await?;
         let mut revision = Sha256::new();
+        // Include administrative changes in the outer evidence delivery check.
+        // Recording an upload never changes this set.
+        if !who.delegated() {
+            let grants = sqlx::query_scalar::<_, Uuid>(
+                "SELECT generation FROM auth_future WHERE tenant_id=$1 AND principal_id=$2
+                 AND revoked_at IS NULL ORDER BY generation",
+            )
+            .bind(who.tenant())
+            .bind(who.principal())
+            .fetch_all(&mut *tx)
+            .await?;
+            for grant in grants {
+                revision.update(grant.as_bytes());
+            }
+        }
         let mut operations = std::collections::BTreeSet::new();
         for (resource, delegable) in scopes {
             for action in [Action::Read, Action::Manage] {

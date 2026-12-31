@@ -479,6 +479,7 @@ impl Service<'_> {
         columns: &[&str],
     ) -> Result<Option<Version>> {
         let a = Access {
+            publication: None,
             resource,
             action: Action::Read,
             columns,
@@ -668,6 +669,7 @@ impl Service<'_> {
                         self.request,
                         Operation::Execute,
                         &Access {
+                            publication: None,
                             resource: &p.resources[0],
                             action: Action::Write,
                             columns: &["region"],

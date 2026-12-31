@@ -32,7 +32,7 @@ unset OPENAI_API_KEY OPENAI_BASE_URL OPENAI_MODEL FULLING_EGRESS_TENANT FULLING_
 unset FULLING_API_PROFILE
 port=18528
 if test "${1:-}" = --mvp; then
-    port=19685
+    port=${FULLING_TEST_MVP_PORT:-19685}
     export FULLING_API_PROFILE=mvp
 fi
 if test "${1:-}" = --gateway; then

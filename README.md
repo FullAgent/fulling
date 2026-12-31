@@ -213,3 +213,5 @@ The example consumes a pre-authorized in-memory snapshot. It groups contracts
 by region and currency, keeps source IDs and flags ambiguous matches within
 the allowed region. Unresolved regions are excluded. It illustrates the
 calculation only. Persistence, authorization, model calls and UI are planned.
+
+Document search and evidence support [opt-in future document reads](crates/fulling-api/README.md#optional-future-document-reads) for a direct principal in one tenant and domain. Migration 236001 and updated runtime grants are required.

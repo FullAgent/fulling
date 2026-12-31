@@ -44,7 +44,7 @@ async fn main() {
             .fetch_one(&owner)
             .await
             .unwrap(),
-        8
+        9
     );
     let grants = include_str!("../../fulling-auth/runtime.sql");
     for sql in [

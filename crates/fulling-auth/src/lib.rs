@@ -146,6 +146,7 @@ pub enum Operation {
     DeletePolicy,
     Revoke,
     Provision,
+    RecordOrigin,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Version {
@@ -189,15 +190,28 @@ pub struct Access<'a> {
     pub action: Action,
     pub columns: &'a [&'a str],
     pub before: Option<&'a Value>,
+    /// Trusted, locked search head only. Never populate from user input.
+    pub publication: Option<(&'a str, i64)>,
     pub after: Option<&'a Value>,
 }
 impl<'a> Access<'a> {
+    fn original_document(&self, who: &Identity) -> Option<(&'a str, i64)> {
+        self.publication.filter(|(_, version)| {
+            *version == 1
+                && self.action == Action::Read
+                && self.columns.is_empty()
+                && self.before.is_none()
+                && self.after.is_none()
+                && !who.delegated()
+        })
+    }
     pub fn full(resource: &'a str, action: Action) -> Self {
         Self {
             resource,
             action,
             columns: &[],
             before: None,
+            publication: None,
             after: None,
         }
     }
@@ -492,6 +506,29 @@ impl Auth {
                 group.insert(digest(&clean)?);
                 policies.push(p.clone());
             }
+            // Only a direct creator can use a publication-bound grant.
+            if let Some((domain, version)) = a.original_document(w) {
+                let grant = sqlx::query_scalar::<_, Uuid>(
+                    "SELECT f.generation FROM auth_future f JOIN auth_origin o USING(tenant_id,generation)
+                     JOIN auth_original_version v USING(tenant_id,resource_id,job)
+                     WHERE f.tenant_id=$1 AND f.principal_id=$2 AND f.domain_id=$3
+                     AND o.resource_id=$4 AND v.version=$5 AND f.revoked_at IS NULL",
+                )
+                .bind(w.tenant()).bind(principal).bind(domain).bind(a.resource).bind(version)
+                .fetch_optional(&mut **tx).await?;
+                if let Some(generation) = grant {
+                    group.insert(digest(&(generation, domain, version))?);
+                    policies.push(Policy {
+                        principal_id: principal.clone(),
+                        resource_id: a.resource.into(),
+                        action: Action::Read,
+                        effect: Effect::Allow,
+                        columns: None,
+                        predicate: None,
+                        expires_at: None,
+                    });
+                }
+            }
             normalized.insert(group);
             allowed &= permits(&policies, a);
         }
@@ -533,6 +570,54 @@ impl Auth {
         )
         .await?;
         result
+    }
+    /// Owner connection only. A revoked generation is never reused.
+    pub async fn future_documents(
+        &self,
+        tenant: &str,
+        principal: &str,
+        domain: &str,
+        enable: bool,
+    ) -> Result<()> {
+        if ![tenant, principal, domain].into_iter().all(valid_id) {
+            return Err(Error::Invalid);
+        }
+        let mut tx = self.pool.begin().await?;
+        context(&mut tx, tenant).await?;
+        sqlx::query("SELECT tenant_id FROM auth_tenants WHERE tenant_id=$1 FOR UPDATE")
+            .bind(tenant)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !sqlx::query_scalar::<_,bool>("SELECT pg_has_role(relowner,'USAGE') FROM pg_class WHERE oid='public.auth_future'::regclass").fetch_one(&mut *tx).await? {
+            return Err(Error::Forbidden)
+        }
+        let changed = if enable {
+            sqlx::query(
+                "INSERT INTO auth_future(tenant_id,principal_id,domain_id,generation)
+            VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+            )
+            .bind(tenant)
+            .bind(principal)
+            .bind(domain)
+            .bind(Uuid::new_v4())
+            .execute(&mut *tx)
+            .await?
+        } else {
+            sqlx::query(
+                "UPDATE auth_future SET revoked_at=clock_timestamp() WHERE tenant_id=$1
+            AND principal_id=$2 AND domain_id=$3 AND revoked_at IS NULL",
+            )
+            .bind(tenant)
+            .bind(principal)
+            .bind(domain)
+            .execute(&mut *tx)
+            .await?
+        };
+        if changed.rows_affected() > 0 {
+            sqlx::query("INSERT INTO auth_audit(decision_id,request_id,tenant_id,principal_id,operation,resource_hash,action,outcome) VALUES($1,$2,$3,$4,$5,$6,'Read','Allowed')").bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(tenant).bind(principal).bind(if enable {"FutureGrant"} else {"FutureRevoke"}).bind(Sha256::digest(domain.as_bytes()).to_vec()).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
     /// Owner-only bootstrap. Delegation is an independent capability on a full allow.
     pub async fn seed(&self, tenant: &str, p: &Policy, delegable: bool) -> Result<Grant> {
@@ -790,6 +875,27 @@ mod tests {
         deny.predicate = Some(Predicate::Eq("row.missing".into(), json!(true)));
         rules.push(deny);
         assert!(!permits(&rules, &a));
+    }
+    #[test]
+    fn original_document_is_direct_and_read_only() {
+        let mut who = Identity {
+            tenant: "t".into(),
+            chain: vec!["writer".into()],
+            credential: Uuid::new_v4(),
+        };
+        let mut a = Access::full("r", Action::Read);
+        assert_eq!(a.original_document(&who), None);
+        a.publication = Some(("domain", 2));
+        assert_eq!(a.original_document(&who), None);
+        a.publication = Some(("domain", 1));
+        assert_eq!(a.original_document(&who), a.publication);
+        for action in [Action::Write, Action::Manage] {
+            a.action = action;
+            assert_eq!(a.original_document(&who), None);
+        }
+        a.action = Action::Read;
+        who.chain.push("agent".into());
+        assert_eq!(a.original_document(&who), None);
     }
     #[test]
     fn rejects_malformed() {

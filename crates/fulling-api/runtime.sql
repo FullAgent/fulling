@@ -9,3 +9,5 @@ GRANT INSERT, UPDATE(attempt,progress,result,error,resource) ON fj_jobs TO fulli
 GRANT INSERT, DELETE, UPDATE(snapshot,revision,guards) ON fp_sources TO fulling_runtime;
 GRANT INSERT ON fp_targets,fj_rows,fj_versions TO fulling_runtime;
 GRANT UPDATE(connection_id) ON search_heads TO fulling_runtime;
+GRANT INSERT (tenant_id,resource_id,job,generation) ON auth_origin TO fulling_runtime;
+GRANT INSERT ON auth_original_version TO fulling_runtime;
