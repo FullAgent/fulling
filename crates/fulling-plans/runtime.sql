@@ -1,0 +1,5 @@
+GRANT SELECT, UPDATE(marker) ON fp_sources,fp_people TO fulling_runtime;
+GRANT SELECT, UPDATE(version,region) ON fp_targets TO fulling_runtime;
+GRANT INSERT ON fp_history TO fulling_runtime;
+GRANT SELECT, INSERT, UPDATE(body) ON fp_plans TO fulling_runtime;
+GRANT SELECT, INSERT ON fp_keys TO fulling_runtime;
