@@ -24,7 +24,7 @@ async fn expect(req: RequestBuilder, status: u16) -> Value {
 #[tokio::test]
 #[ignore = "Requires a fresh offline example and live TLS server"]
 async fn ingestion() {
-    let base = Url::parse("https://127.0.0.1:18411/api/v1/").unwrap();
+    let base = Url::parse(&env::var("FULLING_PUBLIC_BASE_URL").unwrap()).unwrap();
     let socket = env::var("FULLING_TEST_SOCKET").unwrap();
     let data = fs::read_to_string(format!("{socket}/fixtures")).unwrap();
     let vars: HashMap<_, _> = data.lines().map(|s| s.split_once('=').unwrap()).collect();
@@ -48,10 +48,20 @@ async fn ingestion() {
     let other = vars["tenant_b_reader"];
     let writer = vars["tenant_a_writer"];
     let spec = expect(client.get(next(0)).bearer_auth(writer), 200).await;
+    let ops = expect(client.get(next(1)).bearer_auth(writer), 200).await;
+    let low = expect(client.get(next(1)).bearer_auth(reader), 200).await;
+    for op in ["createWorkflow", "createDashboard", "patchDashboard"] {
+        assert!(ops["operations"].as_array().unwrap().contains(&json!(op)));
+        assert!(!low["operations"].as_array().unwrap().contains(&json!(op)));
+    }
     let manager = vars["tenant_a_manager"];
     let human = expect(client.get(next(0)).bearer_auth(manager), 200).await;
     let call = |token: &str, op: &str, id: &str| {
-        let spec = if op == "approvePlan" { &human } else { &spec };
+        let spec = if matches!(op, "approvePlan" | "removeWorkflow") {
+            &human
+        } else {
+            &spec
+        };
         for (path, methods) in spec["paths"].as_object().unwrap() {
             for (method, v) in methods.as_object().unwrap() {
                 if v["operationId"] == op {
@@ -202,6 +212,78 @@ async fn ingestion() {
     )
     .await;
     assert_eq!(dates["items"][0]["expires_on"], json!(date));
+    let schedule = expect(
+        post(
+            writer,
+            "createPlan",
+            "",
+            json!({"intent":"schedule * * * * * UTC","resource_ids":[did,rid]}),
+        ),
+        201,
+    )
+    .await;
+    let plan_id = schedule["id"].as_str().unwrap();
+    let saved = schedule["steps"].as_array().unwrap().last().unwrap()["dataset_id"]
+        .as_str()
+        .unwrap();
+    let mut rule = json!({"plan_id":plan_id,"digest":schedule["digest"]});
+    expect(post(writer, "approvePlan", "", rule.clone()), 403).await;
+    expect(post(manager, "approvePlan", "", rule.clone()), 201).await;
+    rule["approval_id"] =
+        expect(call(writer, "getPlan", plan_id), 200).await["approval_id"].clone();
+    rule["name"] = json!("Weekly");
+    rule["cron"] = json!("0 * * * *");
+    rule["timezone"] = json!("UTC");
+    expect(post(writer, "createWorkflow", "", rule.clone()), 403).await;
+    rule["cron"] = json!("* * * * *");
+    let submit = || {
+        call(writer, "createWorkflow", "")
+            .header("Idempotency-Key", "workflow")
+            .json(&rule)
+    };
+    let (f, g) = tokio::join!(expect(submit(), 201), expect(submit(), 201));
+    assert_eq!(f, g);
+    let flow = f["id"].as_str().unwrap();
+    expect(post(writer, "createWorkflow", "", rule.clone()), 409).await;
+    for _ in 0..30 {
+        if call(writer, "listRows", saved)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            == 200
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        expect(call(writer, "listRows", saved), 200).await["items"][0]["amount"],
+        "123.45"
+    );
+    let board=expect(post(writer,"createDashboard","",json!({"name":"Renewals","dataset_id":saved,"source_process_id":flow,"widgets":[{"id":"sum","type":"metric","fields":["amount"]}]})),201).await;
+    let bid = board["id"].as_str().unwrap();
+    expect(call(manager, "getDashboard", bid), 200).await;
+    expect(call(manager, "listRows", saved), 200).await;
+    expect(call(reader, "getDashboard", bid), 403).await;
+    expect(call(other, "getDashboard", bid), 403).await;
+    expect(call(reader, "listRows", saved), 403).await;
+    let edit = |name: &str| {
+        post(
+            writer,
+            "patchDashboard",
+            bid,
+            json!({"base_revision":1,"ops":[{"op":"rename","name":name}]}),
+        )
+    };
+    let (a, b) = tokio::join!(edit("a").send(), edit("b").send());
+    let mut statuses = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
+    statuses.sort();
+    assert_eq!(statuses, [200, 409]);
+    assert_eq!(
+        expect(call(writer, "getDashboard", bid), 200).await["revision"],
+        2
+    );
     let plan = expect(
         post(
             writer,
@@ -246,6 +328,50 @@ async fn ingestion() {
         request: Uuid::new_v4(),
     };
     let mut tx = fulling_jobs::begin(&pool, "tenant_a").await.unwrap();
+    let svc = fulling_plans::Service {
+        auth: &auth,
+        request: Uuid::new_v4(),
+    };
+    // Simulate recovery on the same slot and ensure a second consumer skips the lock.
+    use sqlx::Acquire;
+    sqlx::query("UPDATE fp_flows SET due=latest-interval '1 day' WHERE id=$1")
+        .bind(flow)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut attempt = tx.begin().await.unwrap();
+    let first = svc.claim(&mut attempt, "tenant_a").await.unwrap().unwrap();
+    let mut concurrent = fulling_jobs::begin(&pool, "tenant_a").await.unwrap();
+    assert!(
+        svc.claim(&mut concurrent, "tenant_a")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    concurrent.rollback().await.unwrap();
+    attempt.rollback().await.unwrap();
+    let mut retry = svc.claim(&mut tx, "tenant_a").await.unwrap().unwrap();
+    assert_eq!(retry.slot, first.slot);
+    let mut empty = tx.begin().await.unwrap();
+    sqlx::query(
+        "UPDATE fp_sources SET snapshot=jsonb_set(snapshot,'{contracts}','[]') WHERE resources=$1",
+    )
+    .bind(retry.resources().as_slice())
+    .execute(&mut *empty)
+    .await
+    .unwrap();
+    assert_eq!(
+        svc.refresh(&mut empty, &who, &mut retry).await,
+        Err(fulling_plans::Error::Unresolved)
+    );
+    empty.rollback().await.unwrap();
+    retry.fail(&mut tx, "tenant_a", false).await.unwrap();
+    sqlx::query("UPDATE fp_flows SET due=latest-interval '1 day' WHERE id=$1")
+        .bind(flow)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(svc.claim(&mut tx, "tenant_a").await.unwrap().is_none());
     let snap = ctx
         .snapshot(&mut tx, doc["resource_id"].as_str().unwrap(), None)
         .await
@@ -266,6 +392,7 @@ async fn ingestion() {
         "west"
     );
     tx.commit().await.unwrap();
+    expect(call(manager, "listRows", saved), 200).await;
     let objects =
         std::path::PathBuf::from(env::var("FULLING_TEST_OBJECTS").unwrap()).join("tenants");
     fs::rename(&objects, objects.with_extension("held")).unwrap();
@@ -278,12 +405,65 @@ async fn ingestion() {
     let owner = sqlx::PgPool::connect_with(
         sqlx::postgres::PgConnectOptions::new()
             .socket(&socket)
-            .port(55211)
+            .port(55228)
             .database("postgres")
             .username("owner"),
     )
     .await
     .unwrap();
+    // Advance the synthetic upstream watermark. Re-import via the normal
+    // HTTPS job path, then advance only the fixture's due clock.
+    for (region, expected) in [("east", "east"), ("", "east")] {
+        let mut seed = fulling_jobs::begin(&owner, "tenant_a").await.unwrap();
+        let records = if region.is_empty() {
+            json!([{"id":"a","customer_id":"c1","region":"north"}])
+        } else {
+            json!([{"id":"a","customer_id":"c1","region":"north"},{"id":"b","customer_id":"c2","region":region}])
+        };
+        sqlx::query(
+            "UPDATE fi_sources SET watermark=watermark+1,records=$1 WHERE tenant='tenant_a'",
+        )
+        .bind(records)
+        .execute(&mut *seed)
+        .await
+        .unwrap();
+        seed.commit().await.unwrap();
+        assert_eq!(
+            wait(expect(table(&Uuid::new_v4().to_string()), 202).await).await["state"],
+            "succeeded"
+        );
+        let mut advance = fulling_jobs::begin(&pool, "tenant_a").await.unwrap();
+        let slot: chrono::DateTime<Utc> = sqlx::query_scalar(
+            "UPDATE fp_flows SET due=clock_timestamp() WHERE id=$1 RETURNING due",
+        )
+        .bind(flow)
+        .fetch_one(&mut *advance)
+        .await
+        .unwrap();
+        advance.commit().await.unwrap();
+        let mut published = None;
+        for _ in 0..50 {
+            let mut check = fulling_jobs::begin(&pool, "tenant_a").await.unwrap();
+            published = sqlx::query_scalar::<_, bool>(
+                "SELECT rows IS NOT NULL FROM fp_batches WHERE id=$1 AND slot=$2",
+            )
+            .bind(flow)
+            .bind(slot)
+            .fetch_optional(&mut *check)
+            .await
+            .unwrap();
+            check.commit().await.unwrap();
+            if published.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(published, Some(!region.is_empty()));
+        assert_eq!(
+            expect(call(manager, "listRows", saved), 200).await["items"][0]["region"],
+            expected
+        );
+    }
     // Hold the tenant claim lock until revocation commits. No queued source
     // can publish under the old identity when the worker resumes.
     let mut fence = fulling_jobs::begin(&pool, "tenant_a").await.unwrap();
@@ -316,6 +496,34 @@ async fn ingestion() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert!(stopped);
+    expect(call(manager, "listRows", saved), 403).await;
+    let mut trigger = fulling_jobs::begin(&pool, "tenant_a").await.unwrap();
+    sqlx::query("UPDATE fp_flows SET due=latest-interval '2 days' WHERE id=$1")
+        .bind(flow)
+        .execute(&mut *trigger)
+        .await
+        .unwrap();
+    trigger.commit().await.unwrap();
+    let mut paused = false;
+    for _ in 0..50 {
+        let mut check = fulling_jobs::begin(&pool, "tenant_a").await.unwrap();
+        paused = sqlx::query_scalar("SELECT state='paused' FROM fp_flows WHERE id=$1")
+            .bind(flow)
+            .fetch_one(&mut *check)
+            .await
+            .unwrap();
+        check.commit().await.unwrap();
+        if paused {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(paused);
+    expect(
+        call(manager, "removeWorkflow", flow).header("Idempotency-Key", "stop"),
+        204,
+    )
+    .await;
     expect(call(writer, "getResource", rid), 401).await;
     expect(call(writer, "listRows", ds), 401).await;
     expect(call(writer, "getEvidence", page), 401).await;

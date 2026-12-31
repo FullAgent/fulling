@@ -23,13 +23,13 @@ set +a
 export FULLING_TEST_SOCKET="$d" FULLING_TEST_OBJECTS="$d/objects"
 mkdir "$d/objects"
 initdb -D "$d/db" -U owner -A trust -E UTF8 --locale=C >"$d/init.log"
-pg_ctl -D "$d/db" -o "-k $d -p 55211 -h ''" -l "$d/pg.log" start
+pg_ctl -D "$d/db" -o "-k $d -p 55228 -h ''" -l "$d/pg.log" start
 (cd "$d" && sh "$OLDPWD/crates/fulling-api/tests/ca.sh" >ca.log 2>&1)
 export FULLING_TLS_CERT="$d/server.pem" FULLING_TLS_KEY="$d/server.key"
 export SSL_CERT_FILE="$d/ca.pem"
-export DATABASE_URL="postgresql://fulling_runtime@localhost:55211/postgres?host=$d"
-export FULLING_BIND_ADDR=127.0.0.1:18411
-export FULLING_PUBLIC_BASE_URL=https://127.0.0.1:18411/api/v1/
+export DATABASE_URL="postgresql://fulling_runtime@localhost:55228/postgres?host=$d"
+export FULLING_BIND_ADDR=127.0.0.1:18528
+export FULLING_PUBLIC_BASE_URL=https://127.0.0.1:18528/api/v1/
 target/debug/examples/local
 target/debug/fulling-api >"$d/http.log" 2>&1 &
 server=$!

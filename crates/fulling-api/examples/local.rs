@@ -21,7 +21,7 @@ async fn main() {
     let options = PgConnectOptions::new()
         .socket(&dir)
         .port(if cfg!(feature = "offline") {
-            55211
+            55228
         } else {
             55213
         })
@@ -44,7 +44,7 @@ async fn main() {
             .fetch_one(&owner)
             .await
             .unwrap(),
-        6
+        7
     );
     let grants = include_str!("../../fulling-auth/runtime.sql");
     for sql in [
@@ -105,6 +105,17 @@ async fn main() {
             ("writer", "crm", Action::Read),
             ("manager", "crm", Action::Read),
             ("manager", "default", Action::Read),
+            ("manager", "datasets", Action::Read),
+            ("manager", "dashboards", Action::Read),
+            ("manager", "plans.schedule", Action::Manage),
+            ("writer", "workflows", Action::Write),
+            ("manager", "workflows", Action::Manage),
+            ("writer", "dashboards", Action::Write),
+            ("writer", "dashboards", Action::Read),
+            ("reader", "dashboards", Action::Read),
+            ("reader", "datasets", Action::Read),
+            ("writer", "datasets", Action::Read),
+            ("writer", "datasets", Action::Write),
             ("manager", "plans.write", Action::Manage),
             ("manager", &doc, Action::Read),
             ("manager", &doc, Action::Write),

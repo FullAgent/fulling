@@ -182,6 +182,62 @@ impl Authorizer for Backend {
                     }
                 }
             }
+
+            for (resource, action, ops) in [
+                ("dashboards", Action::Read, vec!["getDashboard"]),
+                (
+                    "dashboards",
+                    Action::Write,
+                    vec!["createDashboard", "patchDashboard"],
+                ),
+                ("workflows", Action::Write, vec!["createWorkflow"]),
+                ("workflows", Action::Manage, vec!["removeWorkflow"]),
+            ] {
+                if action == Action::Manage && who.delegated() {
+                    continue;
+                }
+                if (resource == "workflows"
+                    && action == Action::Write
+                    && !operations.contains("createPlan"))
+                    || (action != Action::Manage
+                        && self
+                            .auth
+                            .check(
+                                &mut tx,
+                                &who,
+                                id,
+                                Operation::Query,
+                                &auth::Access::full(
+                                    "datasets",
+                                    if resource == "workflows" {
+                                        Action::Write
+                                    } else {
+                                        Action::Read
+                                    },
+                                ),
+                                None,
+                            )
+                            .await
+                            .is_err())
+                {
+                    continue;
+                }
+                if let Ok(v) = self
+                    .auth
+                    .check(
+                        &mut tx,
+                        &who,
+                        id,
+                        Operation::Query,
+                        &auth::Access::full(resource, action),
+                        None,
+                    )
+                    .await
+                {
+                    revision.update(serde_json::to_vec(&v).map_err(|_| Failure::Unavailable)?);
+                    operations.extend(ops.into_iter().map(String::from));
+                }
+            }
         }
         if operations.contains("getPlan") && purpose(&self.auth, &mut tx, &who, id).await?.is_some()
         {
@@ -278,6 +334,17 @@ impl Backend {
     }
     pub fn with_ingestion(mut self, w: fi::Worker) -> Self {
         self.tenants = w.tenants.clone();
+        let db = self.clone();
+        tokio::spawn(async move {
+            loop {
+                for tenant in &db.tenants {
+                    if db.tick(tenant).await.is_err() {
+                        eprintln!("Workflow transaction failed")
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        });
         w.start(self.pool.clone(), self.auth.clone());
         self
     }
@@ -368,6 +435,11 @@ impl Backend {
         ];
         if !self.tenants.is_empty() {
             for op in [
+                "createDashboard",
+                "getDashboard",
+                "patchDashboard",
+                "createWorkflow",
+                "removeWorkflow",
                 "search",
                 "getEvidence",
                 "createPlan",
@@ -400,9 +472,15 @@ impl Backend {
                 };
                 routes.push((
                     op,
-                    if matches!(
+                    if op == "patchDashboard" {
+                        axum::routing::patch(handler)
+                    } else if op == "removeWorkflow" {
+                        delete(handler)
+                    } else if matches!(
                         op,
-                        "search"
+                        "createDashboard"
+                            | "createWorkflow"
+                            | "search"
                             | "createPlan"
                             | "approvePlan"
                             | "runPlan"
@@ -517,6 +595,24 @@ impl Backend {
     async fn job(&self, tx: &mut Tx<'_>, c: &Call) -> Result<Response> {
         let w = &c.who;
         let rows = matches!(c.op, Operation::Page);
+        if rows && c.id.starts_with("saved_") {
+            let svc = plans::Service {
+                auth: &self.auth,
+                request: c.request,
+            };
+            return Ok(Json(
+                svc.page(tx, w, &c.id, c.page.cursor.as_deref(), c.page.limit)
+                    .await
+                    .map_err(|e| {
+                        if e == plans::Error::Expired {
+                            Failure::Expired
+                        } else {
+                            e.into()
+                        }
+                    })?,
+            )
+            .into_response());
+        }
         let version = if !rows {
             c.id.clone()
         } else if let Some(cursor) = &c.page.cursor {
@@ -691,7 +787,7 @@ impl Backend {
             request,
             auth: &self.auth,
         };
-        let post = req.method() == axum::http::Method::POST;
+        let post = req.method() != axum::http::Method::GET;
         let key = if post && op != "search" {
             let mut keys = req.headers().get_all("idempotency-key").iter();
             let k = keys
@@ -743,7 +839,7 @@ impl Backend {
                 domain,
                 file.ok_or(Failure::Argument)?,
             ));
-        } else if post {
+        } else if post && op != "removeWorkflow" {
             if req
                 .headers()
                 .get("content-type")
@@ -786,7 +882,10 @@ impl Backend {
         let mut tx = jobs::begin(&self.pool, who.tenant()).await?;
         let status = if input.is_some() || op == "runPlan" {
             StatusCode::ACCEPTED
-        } else if matches!(op, "createPlan" | "approvePlan") {
+        } else if matches!(
+            op,
+            "createPlan" | "approvePlan" | "createDashboard" | "createWorkflow"
+        ) {
             StatusCode::CREATED
         } else {
             StatusCode::OK
@@ -800,6 +899,14 @@ impl Backend {
                 c.submit(&mut tx, &key, i).await
             } else {
                 match op {
+                    "createDashboard" | "getDashboard" | "patchDashboard" => svc
+                        .board(&mut tx, &who, &id, &key, &body)
+                        .await
+                        .map_err(fi::Error::Plan),
+                    "createWorkflow" | "removeWorkflow" => svc
+                        .workflow(&mut tx, &who, &id, &key, &body)
+                        .await
+                        .map_err(fi::Error::Plan),
                     "createPlan" => {
                         #[derive(Deserialize)]
                         #[serde(deny_unknown_fields)]
@@ -854,6 +961,9 @@ impl Backend {
         match result {
             Ok(v) => {
                 tx.commit().await?;
+                if op == "removeWorkflow" {
+                    return Ok(StatusCode::NO_CONTENT.into_response());
+                }
                 Ok((status, Json(v)).into_response())
             }
             Err(e) => {
@@ -890,6 +1000,7 @@ fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> std::result::Result<T,
 impl From<plans::Error> for Failure {
     fn from(e: plans::Error) -> Self {
         match e {
+            plans::Error::Revision => Self::Revision,
             plans::Error::Invalid => Self::Argument,
             plans::Error::Budget => Self::Budget,
             plans::Error::Unresolved => Self::Unresolved,
@@ -921,6 +1032,7 @@ async fn purpose(
     for (r, p) in [
         ("plans.cost", plans::Purpose::Cost),
         ("plans.write", plans::Purpose::Write),
+        ("plans.schedule", plans::Purpose::Write),
     ] {
         match auth
             .check(
@@ -933,7 +1045,7 @@ async fn purpose(
             )
             .await
         {
-            Ok(_) if selected.is_some() => return Ok(None),
+            Ok(_) if selected.is_some_and(|other| other != p) => return Ok(None),
             Ok(_) => selected = Some(p),
             Err(auth::Error::Forbidden) => (),
             Err(e) => return Err(e),
@@ -947,5 +1059,79 @@ fn multipart_error(e: axum::extract::multipart::MultipartError) -> Failure {
         Failure::TooLarge
     } else {
         Failure::Argument
+    }
+}
+
+impl Backend {
+    async fn tick(&self, tenant: &str) -> Result<()> {
+        use sqlx::Acquire;
+        let mut tx = jobs::begin(&self.pool, tenant).await?;
+        sqlx::query("SET LOCAL idle_in_transaction_session_timeout='30s'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL statement_timeout='15s'")
+            .execute(&mut *tx)
+            .await?;
+        let svc = plans::Service {
+            auth: &self.auth,
+            request: Uuid::new_v4(),
+        };
+        if let Some(mut b) = svc.claim(&mut tx, tenant).await? {
+            let mut sub = tx.begin().await?;
+            let who = self.auth.resume_job(&mut sub, tenant, b.credential()).await;
+            let result: Result<()> = async {
+                let who = who.as_ref().map_err(|_| Failure::Forbidden)?;
+                let ctx = fi::Context {
+                    auth: &self.auth,
+                    who,
+                    request: svc.request,
+                };
+                ctx.prepare(&mut sub, b.resources()).await?;
+                svc.refresh(&mut sub, who, &mut b).await?;
+                Ok(())
+            }
+            .await;
+            if let Err(e) = result {
+                sub.rollback().await?;
+                let pause = matches!(e, Failure::Forbidden | Failure::Invalid | Failure::Stale);
+                b.fail(&mut tx, tenant, pause).await?;
+                if let Ok(ref actor) = who {
+                    auth::audit(
+                        &mut tx,
+                        Some(actor),
+                        svc.request,
+                        Operation::Publish,
+                        Some((&b.id, Action::Write)),
+                        None,
+                        Some(&if pause {
+                            auth::Error::Forbidden
+                        } else {
+                            auth::Error::Invalid
+                        }),
+                    )
+                    .await?;
+                } else {
+                    // A revoked credential no longer resolves to an Identity. Keep the
+                    // denial tenant-scoped using only the locked workflow's stored binding.
+                    sqlx::query("INSERT INTO auth_audit(decision_id,request_id,tenant_id,credential,operation,resource_hash,action,outcome)
+ VALUES(gen_random_uuid(),$1,$2,$3,'Publish',$4,'Write','Forbidden')")
+ .bind(svc.request).bind(tenant).bind(b.credential()).bind(Sha256::digest(b.id.as_bytes()).to_vec()).execute(&mut *tx).await?;
+                }
+            } else {
+                sub.commit().await?;
+                auth::audit(
+                    &mut tx,
+                    who.as_ref().ok(),
+                    svc.request,
+                    Operation::Publish,
+                    Some((&b.id, Action::Write)),
+                    None,
+                    None,
+                )
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 }

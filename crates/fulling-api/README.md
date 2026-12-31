@@ -1,9 +1,9 @@
-# P0 and P1 HTTPS service
+# P0–P2 HTTPS service
 
 This implements discovery, policy creation, lookup and deletion, job polling,
 owner cancellation and authorized result pages. See the [API contract](../../docs/api-reference.md).
 Only discovery is anonymous. The server does no DDL. There are no test
-routes, default credentials, scheduling or model calls. For the full P1 path
+routes, default credentials or model calls. For the full P1 and P2 path
 run `sh crates/fulling-api/tests/p1.sh` from the repository root. See
 [ingestion, search and plans](../fulling-ingest/README.md) for prerequisites,
 credentials, permissions and supported fields.
@@ -126,3 +126,46 @@ credential ID and dataset to the trusted Manifest. A partial grant never
 releases a subset or count. Current implementation scans scopes on discovery
 and revalidation and checks evidence for the entire snapshot per page.
 Large-scale performance, retention cleanup and cloud rollout remain untested.
+
+## Scheduled datasets and dashboards
+
+Run `sh crates/fulling-api/tests/p1.sh` with the prerequisites above. The
+offline build uses local objects, an isolated socket (55228) and temporary
+TLS on loopback (18528). Add `--serve` for a fresh empty fixture. Use the
+printed entry URL and the private fixtures file. Follow the entry links for
+each identity and locate operations by operationId. The ingest test shows
+how to register, upload and resolve synthetic inputs.
+
+Use createPlan with one reviewed PDF for contract expiry or a PDF and
+customer table for next-quarter totals. For example, use intent
+`schedule 0 9 * * 1 Asia/Shanghai`. The minute, hour and weekday support
+a single integer or wildcard, Sunday is 0. Day and month must be wildcards.
+The timezone controls the trigger. Quarter boundaries use P1's UTC calendar.
+Use `schedule * * * * * UTC` for a smoke test. The final plan step gives
+the executor and dataset_id. An independent registered human reviews getPlan
+and calls approvePlan. The executor reloads getPlan and submits createWorkflow
+with the matching cron, timezone, name, plan_id, digest and approval_id.
+The ticket authorizes one registration. Every run and read checks live
+credentials, policy versions, source and domain access and approver scope.
+
+Grant full read on all inputs, domains and connections. The executor needs
+write on workflows and datasets. The approver needs manage on plans.schedule.
+Manage on workflows permits removeWorkflow. Viewers need datasets read and
+their own full source access. Dashboard definitions require dashboards read
+for lookup or write for create and patch. These are tenant-wide collection
+grants. Partial source access fails closed. List rows with listRows after
+the first successful publication. Only saved workflow outputs are supported.
+Use createDashboard with dataset_id and optional workflow ID as
+source_process_id. Patch using base_revision and ops such as
+`[{"op":"rename","name":"West"}]` or set_widgets with a widgets array.
+Tables select scalar output fields, metrics use amount, bars and lines
+pair region or currency with amount.
+
+Workers run with ingestion enabled. Each PostgreSQL transaction locks a due
+workflow with SKIP LOCKED and publishes one immutable batch per UTC minute.
+Disconnect or transaction timeout releases the claim. Downtime can skip
+intermediate minutes. Each run rebuilds from the latest committed P1 versions,
+without reimporting upstream data. Failed or empty batches preserve the last
+success. Authorization changes can pause delivery and require a new plan.
+No scheduled business updates, exports, arbitrary cron expressions, model
+calls, external notifications or workflow history endpoint are supported.
