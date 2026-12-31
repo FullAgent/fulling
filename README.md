@@ -1,40 +1,196 @@
 # Fulling
 
-**Fulling is an AI-native data agent for documents and relational data.**
-The goal is to let people describe a data task in plain language, inspect how
-the result was calculated, and turn it into a dashboard or a recurring workflow.
+**An AI-native data agent for documents and relational data.**
 
-> **Refactor in progress.** This repository currently runs the v3 Next.js
-> application. The Rust data agent described below is the target architecture.
-> Read the [design proposal (中文)](docs/data-agent.md) or
-> [run the current application](#run-the-current-application).
+Ask a question across contracts, spreadsheets and database tables. Trace each
+answer back to its sources, refine the calculation in plain language, then
+save it as a dashboard or a scheduled data workflow.
+
+> **Project status**
+> This README describes the proposed Rust redesign. The code currently runs
+> the v3 Next.js application. [Run v3 locally](#run-the-current-application)
+> or read the [detailed design in Chinese](docs/data-agent.md).
+
+[Example](#from-contracts-to-a-dashboard) · [Architecture](#architecture) · [Indexing](#understanding-data-at-ingestion) · [Retrieval](#finding-evidence-and-computing-results) · [Permissions](#permissions-and-sharing)
 
 ## From contracts to a dashboard
 
 > Which contracts expire next quarter? Match them to customer accounts,
-> show renewal value by region, and refresh the dashboard every Monday.
+> show the contract value by region, and refresh the dashboard every Monday.
 
-This is the first end-to-end workflow we want to support.
+Fulling's first planned workflow starts with signed contracts and a PostgreSQL
+customer table. The agent extracts contract IDs, dates, amounts and currencies,
+then proposes a join on customer ID. You can inspect the join and the fiscal
+quarter boundaries before saving the calculation.
 
-1. **Understand the documents.** Extract dates, amounts and customer identifiers
-   from contracts. Keep a link from each value to the original page or cell.
-2. **Connect the records.** Match contracts to customers in PostgreSQL. Set aside
-   ambiguous matches for review so they cannot silently inflate the totals.
-3. **Compute the result.** Apply the company's fiscal calendar, group by region
-   and currency, and let the user inspect the rows behind each number.
-4. **Save the work.** Keep the transformation and dashboard definitions together.
-   Recheck access on every refresh and whenever someone opens a shared view.
+**Illustrative dashboard output**
 
-## Design choices
+| Region | Currency | Expiring contract value | Matched contracts |
+| --- | --- | ---: | ---: |
+| East | CNY | 300,000 | 2 |
+| East | USD | 50,000 | 1 |
 
-| Area | Direction |
-| --- | --- |
-| Document understanding | One model-driven pipeline. In-house Rust adapters help models access content and locate evidence. |
-| Retrieval | Combine semantic search with exact identifiers, full text and SQL filters. |
-| Execution | Models propose typed operations. Rust validates them and runs computations in Rust or PostgreSQL. |
-| Access | Grant read, write and manage independently, each with its own resource and data scope. |
-| Storage | Keep originals and artifacts in object storage. Keep relational data, metadata, policies and indexes in PostgreSQL. |
-| Inference | Route all inference through approved third-party APIs, including vision, embeddings and reranking. |
+Three of four contracts matched. The fourth has two possible customer accounts.
+It goes into a review queue so neither account gets credited by mistake.
+Currencies stay separate until you choose a conversion rule.
+
+Clicking the CNY total would reveal the two contracts, the customer records
+that determined their region, and the original pages supporting each amount.
+A follow-up like “split this by account owner” changes the grouping while
+keeping the same source records and matching rules.
+
+## Architecture
+
+The proposed implementation starts with a Rust API and independently scalable
+Rust workers in one Cargo workspace. The browser client targets WebAssembly.
+PostgreSQL and object storage hold persistent state. All model inference goes
+through a gateway to approved third-party APIs.
+
+```mermaid
+flowchart TB
+    UI["Web client · API · Scheduler"] --> API["Rust API and identity"]
+    API --> Policy["Permission engine"]
+    Policy --> Intake["Ingestion workers"]
+    Policy --> Plan["Agent and query planner"]
+    Plan --> Check["Validate types and access"]
+    Check --> Exec["Search and data execution"]
+    Exec --> View["Datasets and dashboards"]
+    Intake --> PG[("PostgreSQL")]
+    Intake --> Files[("Object storage")]
+    Exec --> PG
+    Exec --> Files
+    Intake -.-> Gateway["Model gateway"]
+    Plan -.-> Gateway
+    Exec -.-> Gateway
+    Gateway --> Models["Approved model APIs"]
+```
+
+Solid arrows show the main request and storage paths. Dotted arrows show
+model calls. Workers recheck permissions before sending data to a provider,
+committing a change or delivering a result.
+
+| Component | Design choice | Practical benefit |
+| --- | --- | --- |
+| Model gateway | Centralize vision, extraction, embeddings, reasoning and reranking. | A tenant can restrict providers and data regions in one place. |
+| Semantic catalog | Store metric definitions, units, dimensions and source relationships. | Two dashboards can use the same definition of revenue. |
+| Rust executor | Validate typed plans and compile parameterized SQL. | Users can review joins and calculations before a workflow writes data. |
+| PostgreSQL | Keep business tables, policies, job state and search indexes together initially. | Workers can publish a new index version and its metadata in one transaction. |
+| Object storage | Retain versioned originals, evidence and exports. | A reviewer can open the exact source used for a past result. |
+
+## Understanding data at ingestion
+
+PDFs, Word documents, spreadsheets, presentations and images follow one
+model-driven protocol. In-house Rust adapters help the model access bytes,
+images, cells and source locations when direct upload is insufficient.
+The model interprets the content. Rust checks the returned structure and
+preserves the original values for review.
+
+```mermaid
+flowchart TD
+    Doc["Upload a document"] --> Original["Version the original"]
+    Original --> Model["Model extracts structure and facts"]
+    Model --> Validate{"Can the value be verified?"}
+    Validate -->|Yes| Facts["Typed facts with source locations"]
+    Validate -->|No| Review["Review queue"]
+    Review -->|Correct and recheck| Validate
+    DB["Connect a relational table"] --> Schema["Inspect keys, types and definitions"]
+    Facts --> Catalog["Shared semantic catalog"]
+    Schema --> Catalog
+    Catalog --> Index["Publish searchable version"]
+```
+
+- **Reuse the work.** Generate section summaries, contextual embeddings,
+  likely questions and entity links at ingestion. When a section changes,
+  rebuild its representations and dependent summaries. Keep the last complete
+  version available while the replacement is being checked.
+- **Keep evidence separate from interpretation.** Generated questions help
+  find a passage. A citation points to the original page, cell or row.
+  Incomplete extraction stays visible so missing content cannot look like zero.
+- **Preserve business meaning.** A model can suggest that “sales” and
+  “recognized revenue” are related. The catalog records the approved formula,
+  date field, unit and grain before either term drives a calculation.
+
+## Finding evidence and computing results
+
+The planner separates mandatory conditions, such as region and expiry date,
+from semantic intent, such as “customers reporting reliability problems.”
+A high similarity score cannot override a required filter.
+
+```mermaid
+flowchart TD
+    Q["Natural-language request"] --> Scope["Resolve identity and allowed data"]
+    Scope --> P["Build and validate a typed plan"]
+    P --> S["Semantic search"]
+    P --> T["Full text, IDs and entities"]
+    S --> Fusion["Fuse ranks and rerank evidence"]
+    T --> Fusion
+    P --> SQL["Filter and join all eligible rows"]
+    SQL --> Calc["Compute exact aggregates"]
+    Fusion --> Result["Answer, dataset or dashboard"]
+    Calc --> Result
+```
+
+**For discovery**, search passages and section summaries in parallel with
+keywords and exact identifiers. Weighted reciprocal rank fusion combines
+ranked lists without assuming that vector and text scores share a scale.
+A reranker can then evaluate the best candidates against the original question.
+
+**For totals**, run the calculation over the complete authorized population.
+A search for relevant contracts can return ten useful examples. A renewal
+forecast must account for every eligible contract and report unresolved rows.
+If classification is required, track coverage across the whole population
+before publishing the metric.
+
+## Reusable workflows and dashboards
+
+A saved analysis has three independently versioned parts.
+
+| Object | What it contains | What you can change |
+| --- | --- | --- |
+| Data | Documents, source tables and derived datasets | Pin a source version or follow the latest verified release. |
+| Process | Extraction, classification, joins, filters, calculations and schedules | Correct a matching rule and rerun affected steps. |
+| View | Charts, layout, filters, drill-downs and linked selections | Replace a chart or add a filter without re-extracting documents. |
+
+Each run records its input versions, resolved date range, execution identity
+and metric definitions. A failed refresh leaves the last successful timestamp
+visible. Access to earlier results still depends on current permissions.
+
+## Permissions and sharing
+
+The proposed Rust permission engine evaluates **who can perform which action
+on which resource, and over what data**. Read, write and manage are independent
+grants. A regional sales manager might have the following scopes.
+
+| Action | Resource | Scope |
+| --- | --- | --- |
+| Read | Customers | East region, excluding personal identification fields |
+| Write | Customers | Follow-up status on accounts they own in the East region |
+| Manage | Dashboards | Sharing settings on dashboards they created, within delegated limits |
+
+Access defaults to denied. The agent operates within the intersection of
+the caller's rights and its own grants. Field restrictions also apply to
+join keys, filters and grouping. Writes must satisfy policy before and after
+the change.
+
+Sharing a dashboard shares its definition. Each viewer gets a fresh permission
+check on the underlying data. Derived summaries retain source dependencies,
+and a policy change invalidates cached access. If a document cannot be sent
+to an approved model or safely reduced to authorized content, processing stops.
+
+## How we will evaluate the redesign
+
+Permission isolation is a release requirement. Within that boundary, the
+priorities are semantic relevance, exact matching, latency and cost, in that
+order. The [design proposal](docs/data-agent.md) describes the rollout and
+acceptance cases.
+
+- Test retrieval on paraphrases, exact IDs and questions spanning multiple
+  sources. Compare recall and ranking quality across different access scopes.
+- Reconcile dashboard totals against known SQL results, including duplicate
+  keys, currency boundaries and unresolved matches.
+- Test revocation during a running job, shared views, cached results and exports.
+- Measure query latency, indexing throughput, storage and model spend under
+  concurrent workloads before choosing a partitioning strategy.
 
 ## Run the current application
 
