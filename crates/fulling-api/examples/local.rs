@@ -20,7 +20,11 @@ async fn main() {
     assert!(dir.is_absolute() && dir.metadata().unwrap().permissions().mode() & 0o077 == 0);
     let options = PgConnectOptions::new()
         .socket(&dir)
-        .port(55213)
+        .port(if cfg!(feature = "offline") {
+            55211
+        } else {
+            55213
+        })
         .username("owner")
         .database("postgres");
     let owner = PgPool::connect_with(options.clone()).await.unwrap();
@@ -40,7 +44,7 @@ async fn main() {
             .fetch_one(&owner)
             .await
             .unwrap(),
-        3
+        4
     );
     let grants = include_str!("../../fulling-auth/runtime.sql");
     for sql in [
@@ -53,8 +57,47 @@ async fn main() {
     }
     let issuer = env::var("FULLING_ISSUER").unwrap();
     let audience = env::var("FULLING_AUDIENCE").unwrap();
-    let admin = Auth::new(owner, &issuer, &audience).unwrap();
+    let admin = Auth::new(owner.clone(), &issuer, &audience).unwrap();
     let users = support::fixtures(&admin, "ds").await.unwrap();
+    #[cfg(feature = "offline")]
+    for tenant in ["tenant_a", "tenant_b"] {
+        let mut tx = jobs::begin(&owner, tenant).await.unwrap();
+        sqlx::query("INSERT INTO fi_domains VALUES($1,'default')")
+            .bind(tenant)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO fi_sources VALUES($1,'default','crm','public','customers',1,$2)")
+            .bind(tenant)
+            .bind(json!([{"id":1,"region":"north"},{"id":2,"region":null}]))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        for (principal_id, resource_id, action) in [
+            ("reader", "default", Action::Read),
+            ("writer", "default", Action::Read),
+            ("writer", "default", Action::Write),
+            ("writer", "crm", Action::Read),
+        ] {
+            admin
+                .seed(
+                    tenant,
+                    &Policy {
+                        principal_id: principal_id.into(),
+                        resource_id: resource_id.into(),
+                        action,
+                        effect: Effect::Allow,
+                        columns: None,
+                        predicate: None,
+                        expires_at: None,
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+    }
     let worker = PgPool::connect_with(options.username("fj_runtime"))
         .await
         .unwrap();

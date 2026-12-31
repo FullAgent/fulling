@@ -8,6 +8,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use fulling_auth::{self as auth, Action, Auth, Command, Identity, Operation, Tx};
+use fulling_ingest as fi;
 use fulling_jobs as jobs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -48,7 +49,8 @@ impl From<jobs::Error> for Failure {
 pub async fn migrate(pool: &PgPool) -> auth::Result<()> {
     let mut jobs = sqlx::migrate!("../fulling-jobs/migrations");
     let mut http = sqlx::migrate!();
-    for m in [&mut jobs, &mut http] {
+    let mut ingest = sqlx::migrate!("../fulling-ingest/migrations");
+    for m in [&mut jobs, &mut http, &mut ingest] {
         m.set_ignore_missing(true);
         m.run(pool).await.map_err(|_| auth::Error::Storage)?;
     }
@@ -58,6 +60,7 @@ pub async fn migrate(pool: &PgPool) -> auth::Result<()> {
 pub struct Backend {
     pool: PgPool,
     auth: Auth,
+    tenants: Vec<String>,
 }
 impl Authorizer for Backend {
     async fn verify(&self, token: &str, id: Uuid) -> Result<Access> {
@@ -99,6 +102,70 @@ impl Authorizer for Backend {
                     }
                     Err(auth::Error::Forbidden) => (),
                     Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        if self.tenants.iter().any(|t| t == who.tenant()) {
+            let domains: Vec<String> =
+                sqlx::query_scalar("SELECT domain FROM fi_domains WHERE tenant=$1")
+                    .bind(who.tenant())
+                    .fetch_all(&mut *tx)
+                    .await?;
+            for d in domains {
+                let mut can_read = false;
+                for action in [Action::Read, Action::Write] {
+                    match self
+                        .auth
+                        .check(
+                            &mut tx,
+                            &who,
+                            id,
+                            Operation::Query,
+                            &auth::Access::full(&d, action),
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(v) => {
+                            revision
+                                .update(serde_json::to_vec(&v).map_err(|_| Failure::Unavailable)?);
+                            if action == Action::Read {
+                                can_read = true;
+                                operations.extend(
+                                    ["listResources", "getResource", "listReviews"]
+                                        .map(String::from),
+                                );
+                            } else {
+                                operations.extend(
+                                    ["uploadDocument", "getJob", "cancelJob"].map(String::from),
+                                );
+                                if can_read {
+                                    operations.insert("resolveReview".into());
+                                }
+                                let connections:Vec<String>=sqlx::query_scalar("SELECT DISTINCT connection_id FROM fi_sources WHERE tenant=$1 AND domain=$2").bind(who.tenant()).bind(&d).fetch_all(&mut *tx).await?;
+                                for conn in connections {
+                                    if self
+                                        .auth
+                                        .check(
+                                            &mut tx,
+                                            &who,
+                                            id,
+                                            Operation::Query,
+                                            &auth::Access::full(&conn, Action::Read),
+                                            None,
+                                        )
+                                        .await
+                                        .is_ok()
+                                    {
+                                        operations.insert("registerTable".into());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(auth::Error::Forbidden) => (),
+                        Err(e) => return Err(e.into()),
+                    }
                 }
             }
         }
@@ -185,7 +252,16 @@ impl Backend {
     ) -> std::result::Result<Self, &'static str> {
         let auth = Auth::new(pool.clone(), issuer, audience)
             .map_err(|_| "Invalid authentication settings")?;
-        Ok(Self { pool, auth })
+        Ok(Self {
+            pool,
+            auth,
+            tenants: vec![],
+        })
+    }
+    pub fn with_ingestion(mut self, w: fi::Worker) -> Self {
+        self.tenants = w.tenants.clone();
+        w.start(self.pool.clone(), self.auth.clone());
+        self
     }
     pub fn app(self, base: &str) -> std::result::Result<Router, &'static str> {
         let handler = |op, cancel| {
@@ -258,7 +334,7 @@ impl Backend {
                 .await
             }
         };
-        let routes = vec![
+        let mut routes = vec![
             ("getJob", get(handler(Operation::Query, false))),
             ("cancelJob", post(handler(Operation::Query, true))),
             ("listRows", get(handler(Operation::Page, false))),
@@ -272,6 +348,42 @@ impl Backend {
                 delete(handler(Operation::DeletePolicy, false)),
             ),
         ];
+        if !self.tenants.is_empty() {
+            for op in [
+                "uploadDocument",
+                "registerTable",
+                "getResource",
+                "listResources",
+                "listReviews",
+                "resolveReview",
+            ] {
+                let db = self.clone();
+                let handler = move |Extension(a): Extension<Access>,
+                                    Extension(request): Extension<Uuid>,
+                                    path: std::result::Result<
+                    Path<String>,
+                    axum::extract::rejection::PathRejection,
+                >,
+                                    req: Request| async move {
+                    db.ingest(
+                        a.identity.ok_or(Failure::Invalid)?,
+                        request,
+                        op,
+                        path.ok().map(|p| p.0).unwrap_or_default(),
+                        req,
+                    )
+                    .await
+                };
+                routes.push((
+                    op,
+                    if matches!(op, "uploadDocument" | "registerTable" | "resolveReview") {
+                        post(handler).layer(axum::extract::DefaultBodyLimit::max(fi::LIMIT + 65536))
+                    } else {
+                        get(handler)
+                    },
+                ));
+            }
+        }
         router(base, self, routes)
     }
     async fn run(&self, c: Call) -> Result<Response> {
@@ -388,6 +500,25 @@ impl Backend {
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(Failure::Missing)?;
+        if !rows && input["worker"] == "ingest" {
+            let ctx = fi::Context {
+                auth: &self.auth,
+                who: w,
+                request: c.request,
+            };
+            let v = ctx
+                .poll(tx, &c.id, input, &saved, c.cancel.then_some(c.key.as_str()))
+                .await?;
+            return Ok((
+                if c.cancel {
+                    StatusCode::ACCEPTED
+                } else {
+                    StatusCode::OK
+                },
+                Json(v),
+            )
+                .into_response());
+        }
         let manifest: Manifest = serde_json::from_value(input).map_err(|_| Failure::Forbidden)?;
         if rows && manifest.dataset != c.id {
             return Err(Failure::Forbidden);
@@ -454,5 +585,149 @@ impl Backend {
             Json(result),
         )
             .into_response())
+    }
+}
+
+impl From<fi::Error> for Failure {
+    fn from(e: fi::Error) -> Self {
+        match e {
+            fi::Error::Auth(e) => e.into(),
+            fi::Error::Jobs(e) => e.into(),
+            fi::Error::Conflict => Self::Conflict,
+            fi::Error::Missing => Self::Missing,
+            fi::Error::Invalid => Self::Argument,
+            _ => Self::Unavailable,
+        }
+    }
+}
+impl Backend {
+    async fn ingest(
+        &self,
+        who: Identity,
+        request: Uuid,
+        op: &str,
+        id: String,
+        req: Request,
+    ) -> Result<Response> {
+        let c = fi::Context {
+            who: &who,
+            request,
+            auth: &self.auth,
+        };
+        let post = req.method() == axum::http::Method::POST;
+        let key = if post {
+            let mut keys = req.headers().get_all("idempotency-key").iter();
+            let k = keys
+                .next()
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty() && s.len() <= 512)
+                .ok_or(Failure::Argument)?
+                .to_owned();
+            if keys.next().is_some() {
+                return Err(Failure::Argument);
+            }
+            k
+        } else {
+            String::new()
+        };
+        if (post || op == "getResource") && req.uri().query().is_some() {
+            return Err(Failure::Argument);
+        }
+        let p = Query::<fi::Page>::try_from_uri(req.uri())
+            .map_err(|_| Failure::Argument)?
+            .0;
+        let mut input = None;
+        let mut body = vec![];
+        if op == "uploadDocument" {
+            use axum::extract::{FromRequest, Multipart};
+            let mut form = Multipart::from_request(req, &())
+                .await
+                .map_err(|_| Failure::Argument)?;
+            let (mut name, mut domain, mut file) = (None, None, None);
+            while let Some(field) = form.next_field().await.map_err(|_| Failure::Argument)? {
+                match field.name() {
+                    Some("name") if name.is_none() => {
+                        name = Some(field.text().await.map_err(|_| Failure::Argument)?)
+                    }
+                    Some("domain_id") if domain.is_none() => {
+                        domain = Some(field.text().await.map_err(|_| Failure::Argument)?)
+                    }
+                    Some("file") if file.is_none() => {
+                        file = Some(field.bytes().await.map_err(|_| Failure::Argument)?.to_vec())
+                    }
+                    _ => return Err(Failure::Argument),
+                }
+            }
+            input = Some(fi::Input::Pdf(
+                name.ok_or(Failure::Argument)?,
+                domain,
+                file.ok_or(Failure::Argument)?,
+            ));
+        } else if post {
+            if req
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(';').next())
+                != Some("application/json")
+            {
+                return Err(Failure::Argument);
+            }
+            body = axum::body::to_bytes(req.into_body(), 16384)
+                .await
+                .map_err(|_| Failure::Argument)?
+                .to_vec();
+            if op == "registerTable" {
+                input = Some(fi::Input::Table(
+                    serde_json::from_slice(&body).map_err(|_| Failure::Argument)?,
+                ));
+            }
+        }
+        let mut tx = jobs::begin(&self.pool, who.tenant()).await?;
+        let status = if input.is_some() {
+            StatusCode::ACCEPTED
+        } else {
+            StatusCode::OK
+        };
+        let result = if let Some(i) = input {
+            c.submit(&mut tx, &key, i).await
+        } else {
+            match op {
+                "resolveReview" => c.resolve(&mut tx, &id, &key, &body).await,
+                "getResource" => c.snapshot(&mut tx, &id, None).await.map(|s| s.resource),
+                _ => c.list(&mut tx, p, op == "listReviews").await,
+            }
+        };
+        match result {
+            Ok(v) => {
+                tx.commit().await?;
+                Ok((status, Json(v)).into_response())
+            }
+            Err(e) => {
+                tx.rollback().await?;
+                let mut audit = jobs::begin(&self.pool, who.tenant()).await?;
+                let reason = match &e {
+                    fi::Error::Auth(a) => *a,
+                    fi::Error::Db(_) | fi::Error::Storage => auth::Error::Storage,
+                    _ => auth::Error::Invalid,
+                };
+                auth::audit(
+                    &mut audit,
+                    Some(&who),
+                    request,
+                    if post {
+                        Operation::Queue
+                    } else {
+                        Operation::Query
+                    },
+                    None,
+                    None,
+                    Some(&reason),
+                )
+                .await?;
+                audit.commit().await?;
+                Err(e.into())
+            }
+        }
     }
 }

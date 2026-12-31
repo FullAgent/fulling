@@ -12,7 +12,7 @@ Ask a question across contracts, spreadsheets and database tables. Trace each
 answer back to its sources, refine the calculation in plain language, then
 save it as a dashboard or a scheduled data workflow.
 
-> **Unreleased V1.** [Run P0 locally](crates/fulling-api/README.md). The Rust server provides HTTPS discovery, PostgreSQL authentication, policy management, job polling and cancellation, and result pages. Job producers and the workflows below remain planned.
+> **Unreleased V1.** [Run P0 locally](crates/fulling-api/README.md). The Rust server provides HTTPS discovery, PostgreSQL authentication, policy management, job polling and cancellation, and result pages. The optional ingestion worker publishes PDF pages and approved PostgreSQL snapshots with versioned review corrections.
 > [Product specification (中文)](docs/data-agent.md) · [Architecture](docs/architecture.md) · [Dashboard design](docs/design.md)
 
 [Example](#from-contracts-to-a-dashboard) · [Architecture](#architecture) · [Indexing](#understanding-data-at-ingestion) · [Retrieval](#finding-evidence-and-computing-results) · [Permissions](#permissions-and-sharing)

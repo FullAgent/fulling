@@ -149,7 +149,7 @@ fn spec_for(mut doc: Value, access: &Access) -> Value {
     let example = &mut doc["paths"]["/capabilities"]["get"]["responses"]["200"]["content"]["application/json"]
         ["example"];
     example["operations"] = json!(ids);
-    example["max_upload_bytes"] = 0.into();
+    example["max_upload_bytes"] = upload_limit(&ids).into();
     let mut refs = BTreeSet::new();
     fn collect(v: &Value, refs: &mut BTreeSet<String>) {
         match v {
@@ -203,7 +203,7 @@ pub fn router(
     let mut app = Router::new();
     let mut enabled = BTreeSet::new();
     for (id, handler) in handlers {
-        if CORE.contains(&id) || id == "uploadDocument" || !enabled.insert(id.to_owned()) {
+        if CORE.contains(&id) || !enabled.insert(id.to_owned()) {
             return Err("Invalid or disabled operation");
         }
         let path = doc["paths"]
@@ -242,7 +242,7 @@ pub fn router(
     let version = doc["info"]["version"].clone();
     let capabilities = move |axum::Extension(a): axum::Extension<Access>| async move {
         Json(json!({"workspace_id":a.tenant,"operations":a.operations,
-                   "max_upload_bytes":0,"version":version}))
+                   "max_upload_bytes":upload_limit(&a.operations),"version":version}))
     };
     let specification =
         move |axum::Extension(a): axum::Extension<Access>| async move { Json(spec_for(doc, &a)) };
@@ -321,4 +321,12 @@ pub async fn tls(
     axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
         .await
         .map_err(|_| "Invalid TLS configuration")
+}
+
+fn upload_limit(ids: &BTreeSet<String>) -> usize {
+    if ids.contains("uploadDocument") {
+        fulling_ingest::LIMIT
+    } else {
+        0
+    }
 }

@@ -10,6 +10,12 @@ fn setting(name: &'static str) -> Result<String, &'static str> {
 
 #[tokio::main]
 async fn main() -> Result<(), &'static str> {
+    if env::args().nth(1).as_deref() == Some("--pdf-child") {
+        return fulling_ingest::pdf_child().map_err(|e| match e {
+            fulling_ingest::Error::Storage => "Child limit unavailable",
+            _ => "Invalid PDF",
+        });
+    }
     let bind: SocketAddr = setting("FULLING_BIND_ADDR")?
         .parse()
         .map_err(|_| "Invalid FULLING_BIND_ADDR")?;
@@ -32,12 +38,34 @@ async fn main() -> Result<(), &'static str> {
         .await
         .map_err(|_| "Database unavailable")?;
     fulling_api::check_runtime(&pool).await?;
-    let app = Backend::new(
+    let backend = Backend::new(
         pool,
         &setting("FULLING_ISSUER")?,
         &setting("FULLING_AUDIENCE")?,
-    )?
-    .app(&base)?;
+    )?;
+    let backend = if configured > 0 {
+        backend.with_ingestion(
+            fulling_ingest::Worker::configured().map_err(|_| "Invalid OSS settings")?,
+        )
+    } else {
+        backend
+    };
+    #[cfg(feature = "offline")]
+    let backend = if let Ok(dir) = env::var("FULLING_TEST_OBJECTS") {
+        if configured > 0 || !bind.ip().is_loopback() {
+            return Err("Unsafe test settings");
+        }
+        backend.with_ingestion(
+            fulling_ingest::Worker::offline(
+                std::path::Path::new(&dir),
+                vec!["tenant_a".into(), "tenant_b".into()],
+            )
+            .map_err(|_| "Test directory unavailable")?,
+        )
+    } else {
+        backend
+    };
+    let app = backend.app(&base)?;
     if env::var_os("FULLING_TLS_CERT").is_some() || env::var_os("FULLING_TLS_KEY").is_some() {
         let config =
             fulling_api::tls(setting("FULLING_TLS_CERT")?, setting("FULLING_TLS_KEY")?).await?;
