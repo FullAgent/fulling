@@ -14,3 +14,4 @@ ALTER TABLE search_heads ENABLE ROW LEVEL SECURITY;
 ALTER TABLE search_sources ENABLE ROW LEVEL SECURITY;
 CREATE POLICY tenant ON search_heads USING (tenant_id=current_setting('app.tenant_id',true));
 CREATE POLICY tenant ON search_sources USING (tenant_id=current_setting('app.tenant_id',true));
+ALTER TABLE search_heads ADD COLUMN connection_id text;

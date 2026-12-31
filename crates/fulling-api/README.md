@@ -1,12 +1,14 @@
-# P0 HTTPS service
+# P0 and P1 HTTPS service
 
 This implements discovery, policy creation, lookup and deletion, job polling,
 owner cancellation and authorized result pages. See the [API contract](../../docs/api-reference.md).
 Only discovery is anonymous. The server does no DDL. There are no test
-routes, default credentials, ingestion, planning, scheduling or model calls.
-OSS settings are validated for completeness but uploads remain disabled.
+routes, default credentials, scheduling or model calls. For the full P1 path
+run `sh crates/fulling-api/tests/p1.sh` from the repository root. See
+[ingestion, search and plans](../fulling-ingest/README.md) for prerequisites,
+credentials, permissions and supported fields.
 
-## Reproduce on a clean local workspace
+## Reproduce P0 on a clean local workspace
 
 Use Rust 1.96, PostgreSQL 16+ binaries and OpenSSL 3 on PATH. Run as a normal
 user from the repository root with a free loopback port 8443. Use a fresh
@@ -38,12 +40,11 @@ curl --retry 5 --retry-connrefused --cacert "$SSL_CERT_FILE" -fsS "$FULLING_PUBL
 ```
 
 The test CA lasts one day. Only the process trusts its public certificate.
-The fixture initializes migrations twice and checks all three versions.
+The fixture initializes migrations twice and checks all six versions.
 It creates separate owner, HTTP and worker roles. Runtime receives no
 schema privileges beyond usage. The worker uses the Rust queue to publish a
 five-row incomplete dataset ds with one evidence reference ev to source doc,
-plus a queued job for cancellation in each tenant. The producer is a local
-example because POST /runs is future work.
+plus a queued job for cancellation in each tenant. The P0 fixture exercises generic manifests independently of the P1 producer.
 
 The file `$d/fixtures` is created with mode 0600. Its tokens expire after
 30 minutes. Do not print or commit the file.
@@ -103,12 +104,12 @@ Point FULLING_TEST_DATABASE_URL at this database as api213 and run
 ## Deployment boundary (cloud untested)
 
 Use fulling_api::backend::migrate as migration owner with a protected
-search path. The embedded sqlx migrations use 206001, 207001 and 210001.
+search path. The embedded sqlx migrations use 206001, 207001, 209001, 210001, 211 and 212001.
 Provision a separate login without ownership, inherited owner rights,
 superuser, schema creation, role creation, database creation or BYPASSRLS.
-Use [auth grants](../fulling-auth/runtime.sql) excluding auth_chain and
-[HTTP grants](runtime.sql). The worker needs auth_chain and separate queue
-grants. Issue tokens through the trusted provisioning library only.
+Use [auth grants](../fulling-auth/runtime.sql) including auth_chain, then
+[search](../fulling-search/runtime.sql), [plans](../fulling-plans/runtime.sql)
+and [HTTP grants](runtime.sql) for the combined API and worker role. Issue tokens through the trusted provisioning library only.
 
 Set FULLING_ISSUER and FULLING_AUDIENCE explicitly. Inject DATABASE_URL
 and keys via protected runtime configuration. Use verified database TLS.

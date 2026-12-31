@@ -1,5 +1,5 @@
 use super::*;
-async fn lock(tx: &mut Tx<'_>, id: &str) -> Result<()> {
+pub(super) async fn lock(tx: &mut Tx<'_>, id: &str) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,211))")
         .bind(id)
         .execute(&mut **tx)
@@ -14,6 +14,8 @@ async fn save(
     version: i64,
     units: &Value,
 ) -> Result<()> {
+    let mut units = units.clone();
+    super::project::project(tx, tenant, s, version, &mut units).await?;
     sqlx::query("INSERT INTO fi_versions VALUES($1,$2,$3,$4,$5,$6)")
         .bind(tenant)
         .bind(&s.resource)
@@ -109,10 +111,17 @@ pub(super) async fn publish(
 fn apply(u: &mut Value, id: &str, change: &Value) -> Result<()> {
     let v = &change["override_value"];
     if u.get("page").is_some() {
-        if !v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+        if super::project::structured(v) {
+            u["fields"] = v.clone();
+            if u["text"].as_str().is_none_or(|s| s.trim().is_empty()) {
+                u["text"] = v.to_string().into();
+            }
+        } else if v.as_str().is_none_or(|s| s.trim().is_empty()) {
             return Err(Error::Invalid);
+        } else {
+            u["text"] = v.clone();
+            u["fields"] = Value::Null;
         }
-        u["text"] = v.clone();
     } else {
         let fields = u["fields"].as_object_mut().ok_or(Error::Invalid)?;
         let patch = v.as_object().ok_or(Error::Invalid)?;
@@ -330,5 +339,17 @@ impl Context<'_> {
             .unwrap()
             .extend(change.as_object().unwrap().clone());
         Ok(v)
+    }
+}
+
+#[test]
+fn reject_partial_or_unknown_row_corrections() {
+    for fields in [
+        json!({"other":"west"}),
+        json!({"id":"b"}),
+        json!({"region":""}),
+    ] {
+        let mut unit = json!({"row":1,"fields":{"id":"a","region":null},"review":true});
+        assert!(apply(&mut unit, "review", &json!({"override_value":fields})).is_err());
     }
 }

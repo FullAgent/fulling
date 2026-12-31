@@ -13,3 +13,4 @@ FOREACH t IN ARRAY ARRAY['fp_sources','fp_people','fp_targets','fp_history','fp_
  EXECUTE format('CREATE POLICY scoped ON %I USING(tenant=nullif(current_setting(''app.tenant_id'',true),''''))',t);
 END LOOP;
 END $$;
+ALTER TABLE fp_sources ADD COLUMN guards text[] NOT NULL DEFAULT '{}';

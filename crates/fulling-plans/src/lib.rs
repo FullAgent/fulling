@@ -112,7 +112,7 @@ pub async fn publish(
     resources: &[String; 2],
     s: &Snapshot,
 ) -> Result<()> {
-    if resources[0] == resources[1]
+    if (resources[0] == resources[1] && !s.customers.is_empty())
         || resources.iter().any(|r| !valid(r))
         || s.from >= s.before
         || s.versions.iter().any(|r| !valid(r))
@@ -206,6 +206,32 @@ struct Analysis {
     high: bool,
 }
 fn calculate(s: &Snapshot, p: &Plan) -> Result<Analysis> {
+    // The fixed pair key uses the same source twice for a one-input projection.
+    // It has no join, quarter predicate, write target or implicit customer.
+    if p.resources[0] == p.resources[1] {
+        let rows:Vec<_>=s.contracts.iter().map(|c|json!({"contract_id":c.id,"expires_on":c.expires_on,"evidence_id":c.evidence_id,"version":c.version})).collect();
+        let total = rows.len() as u64;
+        let mut issues = vec![];
+        if !p.known {
+            issues.push("specify_contract_expiry")
+        }
+        if !s.complete {
+            issues.push("incomplete_extraction")
+        }
+        let high = s.cost_cents > s.threshold_cents;
+        let view = json!({"id":p.id,"expires_at":p.expires,"effects":["read"],"output_grain":["contract_id"],
+            "assumptions":[{"key":"sources","resources":[p.resources[0]],"versions":[s.versions[0]]}],
+            "estimated_cost":{"estimated_tokens":0,"estimated_usd":money(s.cost_cents.into()),"requires_approval":high},
+            "steps":[{"op":"project","fields":["contract_id","expires_on","evidence_id"]}],"unresolved":issues});
+        return Ok(Analysis {
+            view,
+            rows,
+            matched: total,
+            total,
+            patches: vec![],
+            high,
+        });
+    }
     let keys: Vec<_> = s
         .contracts
         .iter()
@@ -323,6 +349,7 @@ fn calculate(s: &Snapshot, p: &Plan) -> Result<Analysis> {
         high,
     })
 }
+pub const EXPIRY: &str = "逐合同列出到期日及证据";
 pub const READ: &str = "按地区和币种汇总下季度到期合同金额";
 pub const WRITE: &str = "按地区和币种汇总下季度到期合同金额并写回客户地区";
 
@@ -466,6 +493,28 @@ impl Service<'_> {
         .await?
         .ok_or(Error::Denied)?;
         let mut scopes = vec![];
+        let guards: Vec<String> = sqlx::query_scalar(
+            "SELECT guards FROM fp_sources WHERE tenant=$1 AND resources=$2 FOR SHARE",
+        )
+        .bind(who.tenant())
+        .bind(p.resources.as_slice())
+        .fetch_one(&mut **tx)
+        .await?;
+        for resource in guards {
+            scopes.push(
+                self.auth
+                    .check(
+                        tx,
+                        who,
+                        self.request,
+                        Operation::Query,
+                        &Access::full(&resource, Action::Read),
+                        None,
+                    )
+                    .await?,
+            );
+        }
+        let initial_scopes = scopes.len();
         let mut contracts = vec![];
         for mut c in s.contracts {
             if !p.write {
@@ -489,12 +538,12 @@ impl Service<'_> {
                 .await?
             {
                 scopes.push(v);
-                if (s.from..s.before).contains(&c.expires_on) {
+                if p.resources[0] == p.resources[1] || (s.from..s.before).contains(&c.expires_on) {
                     contracts.push(c)
                 }
             }
         }
-        if scopes.is_empty() {
+        if scopes.len() == initial_scopes {
             scopes.push(
                 self.auth
                     .check(
@@ -617,6 +666,27 @@ impl Service<'_> {
             .await?
             .ok_or(Error::Denied)?;
         let mut scopes = vec![];
+        let guards: Vec<String> = sqlx::query_scalar(
+            "SELECT guards FROM fp_sources WHERE tenant=$1 AND resources=$2 FOR SHARE",
+        )
+        .bind(who.tenant())
+        .bind(p.resources.as_slice())
+        .fetch_one(&mut **tx)
+        .await?;
+        for resource in guards {
+            scopes.push(
+                self.auth
+                    .check(
+                        tx,
+                        who,
+                        self.request,
+                        Operation::Query,
+                        &Access::full(&resource, Action::Read),
+                        None,
+                    )
+                    .await?,
+            );
+        }
         for r in &p.resources {
             scopes.push(
                 self.auth
@@ -694,8 +764,12 @@ impl Service<'_> {
             credential: who.credential(),
             resources: r.resource_ids.clone(),
             intent_hash: hash(&r.intent)?,
-            write: r.intent == WRITE,
-            known: matches!(r.intent.as_str(), READ | WRITE),
+            write: r.resource_ids[0] != r.resource_ids[1] && r.intent == WRITE,
+            known: if r.resource_ids[0] == r.resource_ids[1] {
+                r.intent == EXPIRY
+            } else {
+                matches!(r.intent.as_str(), READ | WRITE)
+            },
             expires: Utc::now() + Duration::minutes(30),
             digest: String::new(),
             approvals: BTreeMap::new(),
@@ -828,7 +902,7 @@ impl Service<'_> {
             } else {
                 jobs::Tier::Interactive
             },
-            json!({"plan_id":p.id}),
+            json!({"worker":"plans","plan_id":p.id}),
         )
         .await?;
         if a.high || p.write {
@@ -906,7 +980,11 @@ impl Service<'_> {
                     dataset: Some((format!("ds_{}", lease.id), a.rows)),
                     matched: a.matched,
                     review: a.total - a.matched,
-                    gaps: vec![],
+                    gaps: if a.total > a.matched {
+                        vec!["unmatched".into()]
+                    } else {
+                        vec![]
+                    },
                 }),
             )
             .await?;

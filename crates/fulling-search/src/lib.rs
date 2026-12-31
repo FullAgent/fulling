@@ -283,15 +283,20 @@ impl Service<'_> {
                 continue;
             }
             // Pin the publication through final authorization and commit.
-            let domain: Option<String> = sqlx::query_scalar(
-                "select domain_id from search_heads where tenant_id=$1
+            let domain: Option<(String, Option<String>)> = sqlx::query_as(
+                "select domain_id,connection_id from search_heads where tenant_id=$1
                  and resource_id=$2 and active for share",
             )
             .bind(tenant)
             .bind(&resource)
             .fetch_optional(&mut **tx)
             .await?;
-            if let Some(domain) = domain {
+            if let Some((domain, connection)) = domain {
+                if let Some(conn) = connection {
+                    if !self.can_read(tx, &conn, &mut checked).await? {
+                        continue;
+                    }
+                }
                 if self.can_read(tx, &domain, &mut checked).await? {
                     visible.push(resource);
                 }

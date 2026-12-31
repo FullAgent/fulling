@@ -51,6 +51,14 @@ impl Worker {
         tokio::spawn(async move {
             loop {
                 for tenant in &self.tenants {
+                    if let Ok(Some(l)) = jobs::claim_for(&pool, tenant, 2, 300, Some("plans")).await
+                    {
+                        let svc = fulling_plans::Service {
+                            auth: &auth,
+                            request: Uuid::new_v4(),
+                        };
+                        let _ = svc.process(&pool, tenant, &l).await;
+                    }
                     if let Ok(Some(l)) = jobs::claim_for(&pool, tenant, 2, 90, Some("ingest")).await
                     {
                         let _ = self.process(&pool, &auth, tenant, &l).await;
@@ -231,6 +239,9 @@ fn rows(bytes: &[u8]) -> Result<Vec<Value>> {
         {
             return Err(Error::Invalid);
         }
+        if row.to_string().len() > 245760 {
+            return Err(Error::Invalid);
+        }
         let missing = map
             .values()
             .any(|v| v.is_null() || v.as_str().is_some_and(|v| v.trim().is_empty()));
@@ -243,6 +254,7 @@ pub fn pdf_child() -> Result<()> {
     #[cfg(unix)]
     for (resource, n) in [
         (libc::RLIMIT_CPU, 12),
+        (libc::RLIMIT_CORE, 0),
         #[cfg(target_os = "linux")]
         (libc::RLIMIT_AS, 1024 * 1024 * 1024),
     ] {
@@ -276,10 +288,12 @@ fn pages(bytes: &[u8]) -> Result<Vec<Value>> {
             .unwrap_or_default()
             .replace('\0', "�");
         size += text.len();
-        if size > 2 * 1024 * 1024 {
+        if text.len() > 262144 || size > 2 * 1024 * 1024 {
             return Err(Error::Invalid);
         }
-        let review = text.trim().is_empty()
+        let fields: Value = serde_json::from_str(text.trim()).unwrap_or_default();
+        let review = !super::project::structured(&fields)
+            || text.trim().is_empty()
             || text.contains('�')
             || doc.get_and_decode_page_content(id).map_or(true, |content| {
                 content
@@ -287,7 +301,31 @@ fn pages(bytes: &[u8]) -> Result<Vec<Value>> {
                     .iter()
                     .any(|o| matches!(o.operator.as_str(), "BI" | "Do"))
             });
-        units.push(json!({"page":page,"text":text,"review":review}));
+        units.push(json!({"page":page,"text":text,"fields":fields,"review":review}));
     }
     Ok(units)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rows_require_bounded_uniform_scalar_columns() {
+        for records in [
+            json!([]),
+            json!([{"id":1},{"key":2}]),
+            json!([{"id":[]}]),
+            json!([{}]),
+        ] {
+            assert!(rows(records.to_string().as_bytes()).is_err());
+        }
+        let data = rows(br#"[{"id":1,"region":"west"},{"id":2,"region":null}]"#).unwrap();
+        assert_eq!(data[1]["row"], 2);
+        assert_eq!(data[1]["review"], true);
+        assert_eq!(data[0]["review"], false);
+    }
+    #[test]
+    fn corrupt_pdf_cannot_be_published() {
+        assert!(pages(b"%PDF-1.4\n%%EOF").is_err());
+    }
 }

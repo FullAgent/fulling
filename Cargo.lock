@@ -565,6 +565,8 @@ dependencies = [
  "fulling-auth",
  "fulling-ingest",
  "fulling-jobs",
+ "fulling-plans",
+ "fulling-search",
  "lopdf",
  "reqwest",
  "serde",
@@ -594,8 +596,11 @@ dependencies = [
 name = "fulling-ingest"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "fulling-auth",
  "fulling-jobs",
+ "fulling-plans",
+ "fulling-search",
  "libc",
  "lopdf",
  "object_store",
@@ -620,8 +625,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "fulling-plans"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "fulling-auth",
+ "fulling-jobs",
+ "fulling-renewals",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "fulling-renewals"
 version = "0.1.0"
+
+[[package]]
+name = "fulling-search"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "fulling-auth",
+ "fulling-jobs",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "futures"

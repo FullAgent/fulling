@@ -44,11 +44,13 @@ async fn main() {
             .fetch_one(&owner)
             .await
             .unwrap(),
-        4
+        6
     );
     let grants = include_str!("../../fulling-auth/runtime.sql");
     for sql in [
         grants.split("-- Only required").next().unwrap(),
+        include_str!("../../fulling-plans/runtime.sql"),
+        include_str!("../../fulling-search/runtime.sql"),
         include_str!("../runtime.sql"),
         include_str!("../../fulling-jobs/tests/runtime.sql"),
         &grants.replace("fulling_runtime", "fj_runtime"),
@@ -69,16 +71,48 @@ async fn main() {
             .unwrap();
         sqlx::query("INSERT INTO fi_sources VALUES($1,'default','crm','public','customers',1,$2)")
             .bind(tenant)
-            .bind(json!([{"id":1,"region":"north"},{"id":2,"region":null}]))
+            .bind(json!([{"id":"a","customer_id":"c1","region":"north"},{"id":"b","customer_id":"c2","region":null}]))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO fp_people(tenant,credential) VALUES($1,$2)")
+            .bind(tenant)
+            .bind(users[&(tenant, "manager")].id)
             .execute(&mut *tx)
             .await
             .unwrap();
         tx.commit().await.unwrap();
+        use sha2::{Digest, Sha256};
+        let rid = |v: serde_json::Value| format!("{:x}", Sha256::digest(v.to_string()));
+        let doc = rid(json!([
+            tenant,
+            "default",
+            "renewal.pdf",
+            "/documents",
+            null
+        ]));
+        let table = rid(json!([
+            tenant,
+            "default",
+            "customers",
+            "/tables",
+            ["crm", "public", "customers"]
+        ]));
         for (principal_id, resource_id, action) in [
             ("reader", "default", Action::Read),
             ("writer", "default", Action::Read),
             ("writer", "default", Action::Write),
             ("writer", "crm", Action::Read),
+            ("manager", "crm", Action::Read),
+            ("manager", "default", Action::Read),
+            ("manager", "plans.write", Action::Manage),
+            ("manager", &doc, Action::Read),
+            ("manager", &doc, Action::Write),
+            ("manager", &table, Action::Read),
+            ("writer", &doc, Action::Read),
+            ("writer", &doc, Action::Write),
+            ("writer", &table, Action::Read),
+            ("writer", &table, Action::Write),
         ] {
             admin
                 .seed(

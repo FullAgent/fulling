@@ -48,7 +48,10 @@ async fn ingestion() {
     let other = vars["tenant_b_reader"];
     let writer = vars["tenant_a_writer"];
     let spec = expect(client.get(next(0)).bearer_auth(writer), 200).await;
+    let manager = vars["tenant_a_manager"];
+    let human = expect(client.get(next(0)).bearer_auth(manager), 200).await;
     let call = |token: &str, op: &str, id: &str| {
+        let spec = if op == "approvePlan" { &human } else { &spec };
         for (path, methods) in spec["paths"].as_object().unwrap() {
             for (method, v) in methods.as_object().unwrap() {
                 if v["operationId"] == op {
@@ -81,7 +84,7 @@ async fn ingestion() {
     let table = |k: &str| {
         call(writer, "registerTable", "")
             .header("Idempotency-Key", k)
-            .json(&json!({"name":key,"connection_id":"crm","schema":"public","table":"customers"}))
+            .json(&json!({"name":"customers","connection_id":"crm","schema":"public","table":"customers"}))
     };
     let job = expect(table(&key), 202).await;
     assert_eq!(job["id"], expect(table(&key), 202).await["id"]);
@@ -112,7 +115,7 @@ async fn ingestion() {
     let refreshed = wait(expect(table(&Uuid::new_v4().to_string()), 202).await).await;
     assert_eq!(refreshed["result"]["complete"], true);
     let upload = |bytes: &[u8], k: &str| {
-        let mut b=format!("--boundary\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n{key}.pdf\r\n--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.pdf\"\r\nContent-Type: application/pdf\r\n\r\n").into_bytes();
+        let mut b=b"--boundary\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nrenewal.pdf\r\n--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.pdf\"\r\nContent-Type: application/pdf\r\n\r\n".to_vec();
         b.extend_from_slice(bytes);
         b.extend_from_slice(b"\r\n--boundary--\r\n");
         call(writer, "uploadDocument", "")
@@ -121,13 +124,113 @@ async fn ingestion() {
             .body(b)
     };
     expect(upload(b"bad", "bad"), 400).await;
-    expect(upload(&vec![0; fulling_ingest::LIMIT + 1], "large"), 400).await;
+    expect(upload(&vec![0; fulling_ingest::LIMIT + 1], "large"), 413).await;
     let pdf = document();
     let j = expect(upload(&pdf, &key), 202).await;
     assert_eq!(j["id"], expect(upload(&pdf, &key), 202).await["id"]);
     expect(upload(b"%PDF-1.4 fake %%EOF", &key), 409).await;
     let doc = wait(j).await;
     assert_eq!(doc["state"], "succeeded", "{doc}");
+    let did = doc["resource_id"].as_str().unwrap();
+    let search = |t: &str, r: &str, q: &str| {
+        call(t, "search", "").json(&json!({"query":q,"resource_ids":[r]}))
+    };
+    assert_eq!(
+        expect(search(reader, did, "Synthetic"), 200).await["items"],
+        json!([])
+    );
+    let results = expect(search(writer, did, "Synthetic"), 200).await;
+    let old = results["items"][0]["evidence_id"].as_str().unwrap();
+    assert_eq!(
+        expect(call(writer, "getEvidence", old), 200).await["locator"]["page"],
+        1
+    );
+    expect(call(other, "getEvidence", old), 404).await;
+    let task = expect(
+        call(writer, "listReviews", "").query(&[("resource_id", did), ("status", "pending")]),
+        200,
+    )
+    .await;
+    let task_id = task["items"][0]["id"].as_str().unwrap();
+    use chrono::{Datelike, Months, NaiveDate, Utc};
+    let now = Utc::now().date_naive();
+    let date = NaiveDate::from_ymd_opt(now.year(), 1 + 3 * (now.month0() / 3), 1).unwrap()
+        + Months::new(3);
+    let post = |t: &str, op: &str, id: &str, b: Value| {
+        call(t, op, id)
+            .header("Idempotency-Key", Uuid::new_v4().to_string())
+            .json(&b)
+    };
+    expect(post(writer,"resolveReview",task_id,json!({"reason":"verified","override_value":{"id":"Synthetic","customer_id":"c2","expires_on":date,"currency":"USD","cents":12345}})),200).await;
+    expect(call(writer, "getEvidence", old), 404).await;
+    let hits = expect(search(writer, rid, "west"), 200).await;
+    let ev = hits["items"][0]["evidence_id"].as_str().unwrap();
+    assert_eq!(
+        expect(call(writer, "getEvidence", ev), 200).await["locator"]["row_id"],
+        "2"
+    );
+    let expiry = expect(
+        post(
+            writer,
+            "createPlan",
+            "",
+            json!({"intent":fulling_plans::EXPIRY,"resource_ids":[did]}),
+        ),
+        201,
+    )
+    .await;
+    let listed = wait(
+        expect(
+            post(
+                writer,
+                "runPlan",
+                "",
+                json!({"plan_id":expiry["id"],"digest":expiry["digest"]}),
+            ),
+            202,
+        )
+        .await,
+    )
+    .await;
+    let dates = expect(
+        call(
+            writer,
+            "listRows",
+            listed["result"]["dataset_id"].as_str().unwrap(),
+        ),
+        200,
+    )
+    .await;
+    assert_eq!(dates["items"][0]["expires_on"], json!(date));
+    let plan = expect(
+        post(
+            writer,
+            "createPlan",
+            "",
+            json!({"intent":fulling_plans::WRITE,"resource_ids":[did,rid]}),
+        ),
+        201,
+    )
+    .await;
+    let pid = plan["id"].as_str().unwrap();
+    let mut run = json!({"plan_id":pid,"digest":plan["digest"]});
+    expect(post(writer, "runPlan", "", run.clone()), 403).await;
+    expect(post(writer, "approvePlan", "", run.clone()), 403).await;
+    expect(call(manager, "getPlan", pid), 200).await;
+    expect(post(manager, "approvePlan", "", run.clone()), 201).await;
+    run["approval_id"] = expect(call(writer, "getPlan", pid), 200).await["approval_id"].clone();
+    let analysis = wait(expect(post(writer, "runPlan", "", run.clone()), 202).await).await;
+    assert_eq!(analysis["state"], "succeeded", "{analysis}");
+    expect(post(writer, "runPlan", "", run), 409).await;
+    let ds = analysis["result"]["dataset_id"].as_str().unwrap();
+    let rows = expect(call(writer, "listRows", ds), 200).await;
+    assert_eq!(rows["items"][0]["amount"], "123.45");
+    assert_eq!(rows["items"][0]["evidence"][0]["customer_evidence_id"], ev);
+    let page = rows["items"][0]["evidence_id"].as_str().unwrap();
+    assert_eq!(
+        expect(call(writer, "getEvidence", page), 200).await["locator"]["page"],
+        1
+    );
     let pool = sqlx::PgPool::connect(&env::var("DATABASE_URL").unwrap())
         .await
         .unwrap();
@@ -181,12 +284,41 @@ async fn ingestion() {
     )
     .await
     .unwrap();
+    // Hold the tenant claim lock until revocation commits. No queued source
+    // can publish under the old identity when the worker resumes.
+    let mut fence = fulling_jobs::begin(&pool, "tenant_a").await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('tenant_a',206))")
+        .execute(&mut *fence)
+        .await
+        .unwrap();
+    let queued = expect(table("before-revoke"), 202).await;
     let admin = fulling_auth::Auth::new(owner, "local-test", "local-api").unwrap();
     admin
         .revoke("tenant_a", who.credential(), Uuid::new_v4())
         .await
         .unwrap();
+    fence.commit().await.unwrap();
+    let mut stopped = false;
+    for _ in 0..50 {
+        let mut check = fulling_jobs::begin(&pool, "tenant_a").await.unwrap();
+        let (state, resource): (String, Option<String>) =
+            sqlx::query_as("SELECT state,resource FROM fj_jobs WHERE tenant='tenant_a' AND id=$1")
+                .bind(queued["id"].as_str().unwrap())
+                .fetch_one(&mut *check)
+                .await
+                .unwrap();
+        check.commit().await.unwrap();
+        assert!(resource.is_none());
+        if state == "cancelled" {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(stopped);
     expect(call(writer, "getResource", rid), 401).await;
+    expect(call(writer, "listRows", ds), 401).await;
+    expect(call(writer, "getEvidence", page), 401).await;
     let mut tx = fulling_jobs::begin(&pool, "tenant_a").await.unwrap();
     assert!(ctx.snapshot(&mut tx, rid, None).await.is_err());
 }

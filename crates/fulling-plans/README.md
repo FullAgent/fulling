@@ -45,7 +45,7 @@ Map storage errors to sanitized service errors. Never log bodies or tokens.
 | approvePlan | approve_plan(tx, identity, key, ApprovalRequest, Purpose) | 201 Approval receipt |
 | runPlan | run_plan(tx, identity, key, Run) | Registration, poll job by id for 202 Job |
 
-Pass references as in tests/pg.rs. Only READ and WRITE constants select
+Pass references as in tests/pg.rs. EXPIRY (one document), READ and WRITE constants select
 executable intents. Unknown wording pauses for clarification. The only write
 copies matched regions to contract targets. Supported currencies are CNY and USD.
 Only deterministic replay runs. No external inference, URLs, scripts or SQL input.
@@ -57,9 +57,7 @@ digest as generation, authenticated principal as actor and /runs as path.
 
 ## Worker and results
 
-The shared dispatcher claims via jobs::claim, inspects lease.lock input and
-routes plan_id jobs to service.process(pool, tenant, &lease) after ending the
-inspection transaction. process owns the publication transaction. On domain
+The combined dispatcher uses jobs::claim_for with worker plans and calls service.process(pool, tenant, &lease). process owns the publication transaction. On domain
 failure it rolls back the savepoint and finishes the job failed. Lost leases
 and database failures return an error for lease recovery. Size leases for
 row-by-row checks. Poll using jobs::get_job with Poll, then call service.release_job for the

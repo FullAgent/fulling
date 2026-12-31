@@ -5,6 +5,9 @@ edition = "2024"
 publish = false
 
 [dependencies]
+chrono="0.4"
+fulling-search={path="../fulling-search"}
+fulling-plans={path="../fulling-plans"}
 fulling-auth = { path = "../fulling-auth" }
 sha2 = "0.10"
 fulling-jobs = { path = "../fulling-jobs" }

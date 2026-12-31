@@ -6,3 +6,6 @@ GRANT UPDATE(state, lease_until) ON fj_jobs TO fulling_runtime;
 GRANT SELECT ON auth_chain, fi_domains, fi_sources TO fulling_runtime;
 GRANT SELECT, INSERT ON fi_inputs, fi_versions, fi_reviews, fi_overrides TO fulling_runtime;
 GRANT INSERT, UPDATE(attempt,progress,result,error,resource) ON fj_jobs TO fulling_runtime;
+GRANT INSERT, DELETE, UPDATE(snapshot,revision,guards) ON fp_sources TO fulling_runtime;
+GRANT INSERT ON fp_targets,fj_rows,fj_versions TO fulling_runtime;
+GRANT UPDATE(connection_id) ON search_heads TO fulling_runtime;

@@ -34,6 +34,10 @@ pub enum Failure {
     Argument,
     Conflict,
     Expired,
+    TooLarge,
+    Unresolved,
+    Stale,
+    Budget,
 }
 pub trait Authorizer: Send + Sync + 'static {
     fn verify(
@@ -56,6 +60,18 @@ async fn diagnostics(mut req: Request, next: Next) -> Response {
     let mut r = next.run(req).await;
     if let Some(f) = r.extensions().get::<Failure>() {
         let (status, code, message) = match f {
+            Failure::TooLarge => (413, "FILE_TOO_LARGE", "Check the upload limit."),
+            Failure::Unresolved => (
+                422,
+                "UNRESOLVED_PLAN",
+                "Review outstanding fields and resubmit a supported plan.",
+            ),
+            Failure::Stale => (
+                409,
+                "PLAN_STALE",
+                "Inspect the current sources and create a new plan.",
+            ),
+            Failure::Budget => (403, "BUDGET_EXCEEDED", "Check the workspace budget."),
             Failure::Invalid => (401, "UNAUTHENTICATED", "Supply a valid Bearer token."),
             Failure::Forbidden => (403, "FORBIDDEN", "Check current access and rediscover."),
             Failure::Unavailable => (503, "UNAVAILABLE", "Retry after a delay."),

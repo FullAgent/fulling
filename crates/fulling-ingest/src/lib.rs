@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::sync::Arc;
 use uuid::Uuid;
+mod project;
 mod read;
 mod worker;
 pub use read::*;
@@ -17,6 +18,7 @@ pub use worker::*;
 #[derive(Debug, thiserror::Error)]
 #[error("ingestion failed")]
 pub enum Error {
+    Plan(fulling_plans::Error),
     Auth(#[from] auth::Error),
     Jobs(jobs::Error),
     Db(#[from] sqlx::Error),
@@ -81,6 +83,30 @@ impl Source {
                 )
                 .await?,
         ];
+        // Creation is controlled by domain write. When a resource has its own
+        // scope (including a revoked scope), writes also need its explicit grant.
+        if action == Action::Read
+            || sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM auth_scopes WHERE tenant_id=$1 AND resource_id=$2)",
+            )
+            .bind(c.who.tenant())
+            .bind(&self.resource)
+            .fetch_one(&mut **tx)
+            .await?
+        {
+            versions.push(
+                c.auth
+                    .check(
+                        tx,
+                        c.who,
+                        c.request,
+                        op,
+                        &Access::full(&self.resource, action),
+                        None,
+                    )
+                    .await?,
+            );
+        }
         if let Some(conn) = &self.connection {
             versions.push(
                 c.auth
