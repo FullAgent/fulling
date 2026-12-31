@@ -1,5 +1,5 @@
 //! Runtime composition. Only trusted producers may construct job input and lineage.
-use super::{Access, Authorizer, Failure, router};
+use super::{Access, Authorizer, Failure, profile_router};
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query, Request},
@@ -66,6 +66,7 @@ pub struct Backend {
     pool: PgPool,
     auth: Auth,
     tenants: Vec<String>,
+    mvp: bool,
 }
 // Keep the preview out of the HTTP body until the outer authentication
 // middleware has checked the caller again. This includes idempotent replies.
@@ -142,6 +143,9 @@ impl Authorizer for Backend {
                 }
             }
         }
+        if self.mvp {
+            operations.clear();
+        }
         if self.tenants.iter().any(|t| t == who.tenant()) {
             let domains: Vec<String> =
                 sqlx::query_scalar("SELECT domain FROM fi_domains WHERE tenant=$1")
@@ -166,6 +170,15 @@ impl Authorizer for Backend {
                         Ok(v) => {
                             revision
                                 .update(serde_json::to_vec(&v).map_err(|_| Failure::Unavailable)?);
+                            if self.mvp {
+                                if action == Action::Read {
+                                    operations.extend(["search", "getEvidence"].map(String::from))
+                                } else {
+                                    operations
+                                        .extend(["uploadDocument", "getJob"].map(String::from))
+                                }
+                                continue;
+                            }
                             if action == Action::Read {
                                 can_read = true;
                                 operations.extend(
@@ -215,59 +228,61 @@ impl Authorizer for Backend {
                 }
             }
 
-            for (resource, action, ops) in [
-                ("dashboards", Action::Read, vec!["getDashboard"]),
-                (
-                    "dashboards",
-                    Action::Write,
-                    vec!["createDashboard", "patchDashboard"],
-                ),
-                ("workflows", Action::Write, vec!["createWorkflow"]),
-                ("workflows", Action::Manage, vec!["removeWorkflow"]),
-            ] {
-                if action == Action::Manage && who.delegated() {
-                    continue;
-                }
-                if (resource == "workflows"
-                    && action == Action::Write
-                    && !operations.contains("createPlan"))
-                    || (action != Action::Manage
-                        && self
-                            .auth
-                            .check(
-                                &mut tx,
-                                &who,
-                                id,
-                                Operation::Query,
-                                &auth::Access::full(
-                                    "datasets",
-                                    if resource == "workflows" {
-                                        Action::Write
-                                    } else {
-                                        Action::Read
-                                    },
-                                ),
-                                None,
-                            )
-                            .await
-                            .is_err())
-                {
-                    continue;
-                }
-                if let Ok(v) = self
-                    .auth
-                    .check(
-                        &mut tx,
-                        &who,
-                        id,
-                        Operation::Query,
-                        &auth::Access::full(resource, action),
-                        None,
-                    )
-                    .await
-                {
-                    revision.update(serde_json::to_vec(&v).map_err(|_| Failure::Unavailable)?);
-                    operations.extend(ops.into_iter().map(String::from));
+            if !self.mvp {
+                for (resource, action, ops) in [
+                    ("dashboards", Action::Read, vec!["getDashboard"]),
+                    (
+                        "dashboards",
+                        Action::Write,
+                        vec!["createDashboard", "patchDashboard"],
+                    ),
+                    ("workflows", Action::Write, vec!["createWorkflow"]),
+                    ("workflows", Action::Manage, vec!["removeWorkflow"]),
+                ] {
+                    if action == Action::Manage && who.delegated() {
+                        continue;
+                    }
+                    if (resource == "workflows"
+                        && action == Action::Write
+                        && !operations.contains("createPlan"))
+                        || (action != Action::Manage
+                            && self
+                                .auth
+                                .check(
+                                    &mut tx,
+                                    &who,
+                                    id,
+                                    Operation::Query,
+                                    &auth::Access::full(
+                                        "datasets",
+                                        if resource == "workflows" {
+                                            Action::Write
+                                        } else {
+                                            Action::Read
+                                        },
+                                    ),
+                                    None,
+                                )
+                                .await
+                                .is_err())
+                    {
+                        continue;
+                    }
+                    if let Ok(v) = self
+                        .auth
+                        .check(
+                            &mut tx,
+                            &who,
+                            id,
+                            Operation::Query,
+                            &auth::Access::full(resource, action),
+                            None,
+                        )
+                        .await
+                    {
+                        revision.update(serde_json::to_vec(&v).map_err(|_| Failure::Unavailable)?);
+                        operations.extend(ops.into_iter().map(String::from));
+                    }
                 }
             }
         }
@@ -362,10 +377,19 @@ impl Backend {
             pool,
             auth,
             tenants: vec![],
+            mvp: false,
         })
+    }
+    pub fn mvp(mut self) -> Self {
+        self.mvp = true;
+        self
     }
     pub fn with_ingestion(mut self, w: fi::Worker) -> Self {
         self.tenants = w.tenants.clone();
+        if self.mvp {
+            w.start_documents(self.pool.clone(), self.auth.clone());
+            return self;
+        }
         let db = self.clone();
         tokio::spawn(async move {
             loop {
@@ -527,7 +551,11 @@ impl Backend {
                 ));
             }
         }
-        router(base, self, routes)
+        if self.mvp && self.tenants.is_empty() {
+            return Err("MVP requires object storage and ingestion tenants");
+        }
+        let mvp = self.mvp;
+        profile_router(base, self, routes, mvp)
     }
     async fn run(&self, c: Call) -> Result<Response> {
         let mut tx = jobs::begin(&self.pool, c.who.tenant()).await?;
@@ -661,6 +689,9 @@ impl Backend {
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(Failure::Missing)?;
+        if self.mvp && (input["worker"] != "ingest" || input["kind"] != "document") {
+            return Err(Failure::Missing);
+        }
         if !rows && input["worker"] == "ingest" {
             let ctx = fi::Context {
                 auth: &self.auth,
@@ -906,9 +937,18 @@ impl Backend {
                 }
             };
             return if op == "search" {
-                Ok(Json(service.search(parse(&body)?).await.map_err(map)?).into_response())
+                let mut hits = service.search(parse(&body)?).await.map_err(map)?;
+                if self.mvp {
+                    hits.items
+                        .retain(|h| matches!(h.locator, fulling_search::Locator::Page { .. }));
+                }
+                Ok(Json(hits).into_response())
             } else {
-                Ok(Json(service.get_evidence(&id).await.map_err(map)?).into_response())
+                let hit = service.get_evidence(&id).await.map_err(map)?;
+                if self.mvp && !matches!(hit.locator, fulling_search::Locator::Page { .. }) {
+                    return Err(Failure::Missing);
+                }
+                Ok(Json(hit).into_response())
             };
         }
         let mut tx = jobs::begin(&self.pool, who.tenant()).await?;
@@ -1280,6 +1320,36 @@ mod preview_contract {
     }
 
     #[tokio::test]
+    async fn mvp_does_not_register_disabled_handlers_even_when_granted() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let route = post(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { StatusCode::CREATED }
+        });
+        let app = profile_router(
+            "https://fixture.invalid/api/v1/",
+            Verification(Arc::new(AtomicUsize::new(0)), None),
+            vec![("createPlan", route)],
+            true,
+        )
+        .unwrap();
+        for authenticated in [false, true] {
+            let mut req = Request::post("/api/v1/plans");
+            if authenticated {
+                req = req.header("authorization", "Bearer fixture");
+            }
+            assert_eq!(
+                dispatch(app.clone(), req.body(Body::empty()).unwrap())
+                    .await
+                    .status(),
+                404
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn middleware_requires_identity_on_each_delivery_even_with_identical_key() {
         // Supply the handler's output boundary, not a simulated idempotency store.
         // The closed pool cannot connect. Identity must fail before pool acquisition.
@@ -1326,7 +1396,7 @@ mod preview_contract {
                     response
                 }
             });
-            let app = router(
+            let app = crate::router(
                 "https://fixture.invalid/api/v1/",
                 Verification(checks.clone(), failure),
                 vec![("createPlan", route)],

@@ -48,9 +48,21 @@ impl Worker {
         })
     }
     pub fn start(self, pool: PgPool, auth: Auth) {
+        self.launch(pool, auth, false)
+    }
+    pub fn start_documents(self, pool: PgPool, auth: Auth) {
+        self.launch(pool, auth, true)
+    }
+    fn launch(self, pool: PgPool, auth: Auth, documents: bool) {
         tokio::spawn(async move {
             loop {
                 for tenant in &self.tenants {
+                    if documents {
+                        if let Ok(Some(l)) = jobs::claim_document(&pool, tenant).await {
+                            let _ = self.process(&pool, &auth, tenant, &l).await;
+                        }
+                        continue;
+                    }
                     if let Ok(Some(l)) = jobs::claim_for(&pool, tenant, 2, 300, Some("plans")).await
                     {
                         let svc = fulling_plans::Service {

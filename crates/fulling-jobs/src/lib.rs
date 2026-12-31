@@ -149,6 +149,21 @@ pub async fn claim_for(
     seconds: i32,
     worker: Option<&str>,
 ) -> Result<Option<Lease>> {
+    claim_filtered(pool, tenant, capacity, seconds, worker, None).await
+}
+
+pub async fn claim_document(pool: &PgPool, tenant: &str) -> Result<Option<Lease>> {
+    claim_filtered(pool, tenant, 2, 90, Some("ingest"), Some("document")).await
+}
+
+async fn claim_filtered(
+    pool: &PgPool,
+    tenant: &str,
+    capacity: i64,
+    seconds: i32,
+    worker: Option<&str>,
+    kind: Option<&str>,
+) -> Result<Option<Lease>> {
     if capacity < 1 || seconds < 1 {
         return Err(Error::Invalid);
     }
@@ -158,12 +173,12 @@ pub async fn claim_for(
         .execute(&mut *tx)
         .await?;
     let row=sqlx::query("WITH candidate AS (
- SELECT id FROM fj_jobs WHERE tenant=$1 AND ($4::text IS NULL OR input->>'worker'=$4) AND (state='queued' OR (state='running' AND lease_until<=statement_timestamp()))
+ SELECT id FROM fj_jobs WHERE tenant=$1 AND ($4::text IS NULL OR input->>'worker'=$4) AND ($5::text IS NULL OR input->>'kind'=$5) AND (state='queued' OR (state='running' AND lease_until<=statement_timestamp()))
  AND (SELECT count(*) FROM fj_jobs WHERE tenant=$1 AND state='running' AND lease_until>statement_timestamp())<$2
  ORDER BY tier DESC,created,id LIMIT 1 FOR UPDATE SKIP LOCKED)
  UPDATE fj_jobs j SET state='running',attempt=attempt+1,lease_until=clock_timestamp()+make_interval(secs=>$3::int)
  FROM candidate c WHERE j.tenant=$1 AND j.id=c.id RETURNING j.id,actor,generation,attempt")
- .bind(tenant).bind(capacity).bind(seconds).bind(worker).fetch_optional(&mut *tx).await?;
+ .bind(tenant).bind(capacity).bind(seconds).bind(worker).bind(kind).fetch_optional(&mut *tx).await?;
     tx.commit().await?;
     Ok(row.map(|r| Lease {
         id: r.get("id"),

@@ -169,3 +169,35 @@ without reimporting upstream data. Failed or empty batches preserve the last
 success. Authorization changes can pause delivery and require a new plan.
 No scheduled business updates, exports, arbitrary cron expressions, model
 calls, external notifications or workflow history endpoint are supported.
+
+## Document MVP
+
+Set `FULLING_API_PROFILE=mvp` explicitly before launching `fulling-api`.
+Unset selects compatibility mode. Other values, including an empty string,
+fail startup. Use the existing TLS listener or a same-host HTTPS terminator
+with a loopback backend. Keep infrastructure health probes separate.
+The release needs the existing migrations and runtime grants, issuer and
+audience, a private S3-compatible HTTPS bucket (all five FULLING_OSS_*
+variables) and a nonempty FULLING_INGEST_TENANTS list. No model credentials
+are needed. Provision tenant credentials, fi_domains and policies using the
+trusted administrator. No policy or review endpoints are enabled.
+
+Start at GET /api/v1/ and use the Bearer-protected specification and
+capabilities. Only uploadDocument, getJob, search and getEvidence are
+registered as business operations. Disabled paths return 404. The worker
+only claims document ingestion. No plan execution or workflow scheduler
+starts. Use dedicated MVP tenants and storage. Do not run unrestricted
+workers against their queues.
+
+Upload a PDF with extractable text on every page (up to 200 pages) to a
+writable domain, defaulting to default. Poll the job as the submitting actor
+with unchanged authorization. Use resource_id to search after trusted
+provisioning grants read on both the domain and document. Existing resource
+policies also constrain writes. Follow evidence_id to the page excerpt.
+Unconfirmed structured fields remain incomplete even when original text
+can be searched. Empty-text pages can prevent indexing. No OCR, review
+resolution, structured analysis or table import is included.
+
+Run `sh crates/fulling-api/tests/p1.sh --mvp` from the repository root with
+Rust 1.96, PostgreSQL 16 tools, curl and OpenSSL. This uses loopback TLS
+on 19685, a private PostgreSQL socket and temporary local test objects.

@@ -259,9 +259,42 @@ pub fn router(
     auth: impl Authorizer,
     handlers: Vec<(&str, MethodRouter)>,
 ) -> Result<Router, &'static str> {
+    profile_router(base, auth, handlers, false)
+}
+
+const MVP_OPS: [&str; 4] = ["uploadDocument", "getJob", "search", "getEvidence"];
+
+fn profile_router(
+    base: &str,
+    auth: impl Authorizer,
+    mut handlers: Vec<(&str, MethodRouter)>,
+    mvp: bool,
+) -> Result<Router, &'static str> {
     let url = public_url(base)?;
     let prefix = url.path().trim_end_matches('/');
     let mut doc: Value = serde_json::from_str(CONTRACT).unwrap();
+    if mvp {
+        handlers.retain(|(id, _)| MVP_OPS.contains(id));
+        doc["components"]["schemas"]["Capabilities"]["properties"]["operations"]["description"] = json!(
+            "Candidate operation IDs only. Individual resources require current authorization."
+        );
+        doc["paths"]["/jobs/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["examples"].as_object_mut().unwrap().remove("analysis");
+        doc["x-navigation"]["steps"] = json!([
+            ["upload","uploadDocument",{}],
+            ["ingest","getJob",{"id":"upload#/id"}],
+            ["hits","search",{"resource_ids[]":"ingest#/resource_id"}],
+            ["evidence","getEvidence",{"id":"hits#/items/0/evidence_id"}]
+        ]);
+        doc["x-navigation"]["recovery"] = json!({"401":"Renew same identity and rediscover","403,404":"Stop and discard inaccessible data","409":"Check original upload key and body before replay","503":"Respect retryable and Retry-After"});
+        doc["x-navigation"]["guards"]["getJob"] = json!(
+            "Wait until succeeded. Stop on failure. Use resource_id only with read access. Pending review means incomplete extraction. Search page text only."
+        );
+        doc["paths"]["/documents"]["post"]["summary"] = json!("Upload a text PDF for page search");
+        doc["components"]["schemas"]["Job"]["properties"]["result"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("dataset_id");
+    }
     doc["servers"] = json!([{"url":base.trim_end_matches('/')}]);
     let entry =
         doc["paths"]["/"]["get"]["responses"]["200"]["content"]["application/json"]["example"]
@@ -323,6 +356,14 @@ pub fn router(
         let public = req.uri().path() == anonymous && req.method() == "GET";
         let enabled = enabled.clone();
         async move {
+            if mvp
+                && req
+                    .extensions()
+                    .get::<axum::extract::MatchedPath>()
+                    .is_none()
+            {
+                return Err(Failure::Missing);
+            }
             let mut headers = req.headers().get_all(header::AUTHORIZATION).iter();
             let Some(value) = headers.next() else {
                 return if public {

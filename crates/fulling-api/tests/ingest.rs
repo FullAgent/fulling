@@ -50,9 +50,12 @@ async fn ingestion() {
     let spec = expect(client.get(next(0)).bearer_auth(writer), 200).await;
     let ops = expect(client.get(next(1)).bearer_auth(writer), 200).await;
     let low = expect(client.get(next(1)).bearer_auth(reader), 200).await;
-    for op in ["createWorkflow", "createDashboard", "patchDashboard"] {
-        assert!(ops["operations"].as_array().unwrap().contains(&json!(op)));
-        assert!(!low["operations"].as_array().unwrap().contains(&json!(op)));
+    let mvp = env::var("FULLING_API_PROFILE").as_deref() == Ok("mvp");
+    if !mvp {
+        for op in ["createWorkflow", "createDashboard", "patchDashboard"] {
+            assert!(ops["operations"].as_array().unwrap().contains(&json!(op)));
+            assert!(!low["operations"].as_array().unwrap().contains(&json!(op)));
+        }
     }
     let manager = vars["tenant_a_manager"];
     let human = expect(client.get(next(0)).bearer_auth(manager), 200).await;
@@ -91,6 +94,92 @@ async fn ingestion() {
         panic!("job timeout")
     };
     let key = Uuid::new_v4().to_string();
+    let upload = |bytes: &[u8], k: &str| {
+        let mut b=b"--boundary\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nrenewal.pdf\r\n--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.pdf\"\r\nContent-Type: application/pdf\r\n\r\n".to_vec();
+        b.extend_from_slice(bytes);
+        b.extend_from_slice(b"\r\n--boundary--\r\n");
+        call(writer, "uploadDocument", "")
+            .header("Idempotency-Key", k)
+            .header("Content-Type", "multipart/form-data; boundary=boundary")
+            .body(b)
+    };
+    if mvp {
+        let allowed = [
+            "getEntry",
+            "getCapabilities",
+            "getOpenAPI",
+            "uploadDocument",
+            "getJob",
+            "search",
+            "getEvidence",
+        ];
+        fn check_refs(node: &Value, root: &Value) {
+            if let Some(reference) = node["$ref"].as_str() {
+                assert!(
+                    root.pointer(reference.strip_prefix('#').unwrap()).is_some(),
+                    "{reference}"
+                );
+            }
+            match node {
+                Value::Object(obj) => obj.values().for_each(|v| check_refs(v, root)),
+                Value::Array(items) => items.iter().for_each(|v| check_refs(v, root)),
+                _ => (),
+            }
+        }
+        check_refs(&spec, &spec);
+        let advertised = ops["operations"].as_array().unwrap();
+        assert_eq!(advertised.len(), allowed.len());
+        for name in allowed {
+            assert!(advertised.contains(&json!(name)));
+        }
+        assert!(
+            !low["operations"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("uploadDocument"))
+        );
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../docs/openapi.json")).unwrap();
+        for (path, methods) in contract["paths"].as_object().unwrap() {
+            for (method, v) in methods.as_object().unwrap() {
+                let op = v["operationId"].as_str().unwrap();
+                if allowed.contains(&op) {
+                    assert_eq!(spec["paths"][path][method]["operationId"], op);
+                    continue;
+                }
+                assert!(!spec.to_string().contains(op), "{op}");
+                let url = format!(
+                    "{}{}",
+                    base,
+                    path.trim_start_matches('/').replace("{id}", "fixture")
+                );
+                let request = client
+                    .request(method.to_uppercase().parse().unwrap(), url)
+                    .bearer_auth(writer);
+                expect(request, 404).await;
+            }
+        }
+        assert_eq!(spec["x-navigation"]["steps"][3][1], "getEvidence");
+        let pdf = document();
+        let j = expect(upload(&pdf, &key), 202).await;
+        assert_eq!(j["id"], expect(upload(&pdf, &key), 202).await["id"]);
+        let doc = wait(j).await;
+        assert_eq!(doc["state"], "succeeded");
+        assert_eq!(doc["result"]["complete"], false);
+        let search = |token: &str| {
+            call(token, "search", "")
+                .json(&json!({"query":"Synthetic","resource_ids":[doc["resource_id"]]}))
+        };
+        let hits = expect(search(writer), 200).await;
+        let ev = hits["items"][0]["evidence_id"].as_str().unwrap();
+        assert_eq!(
+            expect(call(writer, "getEvidence", ev), 200).await["locator"]["page"],
+            1
+        );
+        assert_eq!(expect(search(reader), 200).await["items"], json!([]));
+        expect(call(other, "getEvidence", ev), 404).await;
+        return;
+    }
     let table = |k: &str| {
         call(writer, "registerTable", "")
             .header("Idempotency-Key", k)
@@ -124,15 +213,6 @@ async fn ingestion() {
     );
     let refreshed = wait(expect(table(&Uuid::new_v4().to_string()), 202).await).await;
     assert_eq!(refreshed["result"]["complete"], true);
-    let upload = |bytes: &[u8], k: &str| {
-        let mut b=b"--boundary\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nrenewal.pdf\r\n--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.pdf\"\r\nContent-Type: application/pdf\r\n\r\n".to_vec();
-        b.extend_from_slice(bytes);
-        b.extend_from_slice(b"\r\n--boundary--\r\n");
-        call(writer, "uploadDocument", "")
-            .header("Idempotency-Key", k)
-            .header("Content-Type", "multipart/form-data; boundary=boundary")
-            .body(b)
-    };
     expect(upload(b"bad", "bad"), 400).await;
     expect(upload(&vec![0; fulling_ingest::LIMIT + 1], "large"), 413).await;
     let pdf = document();
