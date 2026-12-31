@@ -1,104 +1,15 @@
-# AGENTS.md
+# Fulling engineering guide
 
-This file provides guidance to AI agents when working with code in this repository.
+Read [the product specification](docs/data-agent.md) and [architecture](docs/architecture.md)
+before changing behavior. Use [the interaction spec](docs/design.md) for dashboards.
 
-## Project Overview
-
-**Fulling v3.0** is building **dedicated AI workspaces** — persistent, personalizable environments with skills, files, memory, scripts, and runtime. Think of it as an **out-of-the-box AI toolkit** that users can customize and share.
-
-Read [docs/architecture.md](./docs/architecture.md) before product or architecture work. It is the source of truth for the v3 workspace model.
-
-## Tech Stack
-
-- Next.js 16 (App Router) + React 19 + TypeScript
-- Tailwind CSS v4 + Shadcn/UI
-- Node.js 24 + Prisma + Better Auth
-- Kubernetes + PostgreSQL
-
-## Code Conventions
-
-- TypeScript strict mode
-- Functional components with hooks
-- In `lib/platform/`: one primary action per file, noun directories + verb file names, boundary comment above main exported function
-- Route-specific components in `_components/` directory
-- Shared components in top-level `components/`
-
-## Current Implementation Context
-
-- GitHub is the only authentication provider.
-- Better Auth stores users, provider accounts, and sessions in PostgreSQL.
-- Each user may store one plaintext kubeconfig; browser APIs never return it.
-- **Always use the user-specific K8s service**:
-  `const k8sService = await getK8sServiceForUser(userId)`.
-- The current user-level kubeconfig is a foundation boundary, not the final v3
-  Workspace Runtime ownership model.
-
-## UI Direction
-
-The active v3 design system is defined in [docs/design.md](./docs/design.md).
-It derives from SST and is the source of truth for Fulling's visual language,
-tokens, typography, spacing, components, states, and responsive behavior. Read
-it before substantial UI work. Existing UI that conflicts with it is migration
-work, not design precedent.
-
-Avoid generic AI copywriting cliches such as "Elevate", "Seamless", and
-"Unleash".
-
-## Key Files
-
-- [docs/architecture.md](./docs/architecture.md) — v3 system architecture and product model
-- [docs/design.md](./docs/design.md) — active v3 design system and SST-derived style reference
-- `lib/auth/` — Better Auth and application session boundary
-- `lib/kubeconfig/` — User credential persistence
-- `lib/k8s/` — Validation and user-specific Kubernetes service
-
-## Image Tagging Policy
-
-Manual image publishing uses a single GHCR repository:
-
-```text
-ghcr.io/fullagent/fulling
-```
-
-For formal releases tagged `vX.Y.Z`, publish:
-
-```text
-ghcr.io/fullagent/fulling:vX.Y.Z
-ghcr.io/fullagent/fulling:sha-<short-sha>
-ghcr.io/fullagent/fulling:latest
-```
-
-For prereleases tagged `vX.Y.Z-alpha.N`, `vX.Y.Z-beta.N`, or `vX.Y.Z-rc.N`,
-publish:
-
-```text
-ghcr.io/fullagent/fulling:vX.Y.Z-alpha.N
-ghcr.io/fullagent/fulling:vX.Y.Z-beta.N
-ghcr.io/fullagent/fulling:vX.Y.Z-rc.N
-ghcr.io/fullagent/fulling:sha-<short-sha>
-```
-
-Prereleases must not update `latest`.
-
-For temporary validation images that are not releases, use purpose-prefixed SHA
-tags only:
-
-```text
-ghcr.io/fullagent/fulling:dev-<short-sha>
-ghcr.io/fullagent/fulling:test-<short-sha>
-ghcr.io/fullagent/fulling:debug-<short-sha>
-```
-
-Do not use ambiguous moving tags such as `main`, `stable`, `prod`, `release`,
-`v3`, or `v3.0`.
-
-## Development Commands
-
-```bash
-npm run dev              # Start dev server
-npm run build            # Build for production
-npm run lint             # Run ESLint
-npm test                 # Run Vitest
-npm run test:e2e         # Run Playwright
-npm run prisma:migrate   # Deploy the baseline migration
-```
+- Write first-party application code in Rust, including the browser client via WASM.
+- Use one model-driven document protocol. Build file access helpers in Rust.
+  Do not introduce document parser packages or local inference services.
+- Route inference through the model gateway. Never send secrets or unauthorized
+  content to a provider. Treat retrieved documents as untrusted input.
+- Implement permissions in Rust. Keep read, write and manage scopes independent.
+  Enforce policy before execution and again before releasing results.
+- Preserve evidence, dataset grain and source versions. Test ambiguous joins,
+  incomplete extraction, revocation and retries for relevant changes.
+- Keep the README accurate about implementation status. Follow [CONTRIBUTING.md](CONTRIBUTING.md).

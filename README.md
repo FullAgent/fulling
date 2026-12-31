@@ -6,10 +6,8 @@ Ask a question across contracts, spreadsheets and database tables. Trace each
 answer back to its sources, refine the calculation in plain language, then
 save it as a dashboard or a scheduled data workflow.
 
-> **Project status**
-> This README describes the proposed Rust redesign. The code currently runs
-> the v3 Next.js application. [Run v3 locally](#run-the-current-application)
-> or read the [detailed design in Chinese](docs/data-agent.md).
+> **Design stage.** The workflows below describe the target product.
+> [Product specification (中文)](docs/data-agent.md) · [Architecture](docs/architecture.md) · [Dashboard design](docs/design.md)
 
 [Example](#from-contracts-to-a-dashboard) · [Architecture](#architecture) · [Indexing](#understanding-data-at-ingestion) · [Retrieval](#finding-evidence-and-computing-results) · [Permissions](#permissions-and-sharing)
 
@@ -192,18 +190,4 @@ acceptance cases.
 - Measure query latency, indexing throughput, storage and model spend under
   concurrent workloads before choosing a partitioning strategy.
 
-## Run the current application
-
-Use Node.js 24.18+ and npm 11. The public app starts with sign-in disabled.
-
-```sh
-npm ci
-npm run dev
-```
-
-Open [localhost:3000](http://localhost:3000). The authenticated v3 workspace
-requires PostgreSQL and GitHub OAuth. **It stores kubeconfigs in plaintext.**
-Review the [setup and credential boundary](docs/v3-development.md) before
-configuring credentials.
-
-[Contributing](CONTRIBUTING.md) · [v3 architecture](docs/architecture.md) · [MIT license](LICENSE)
+[Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)

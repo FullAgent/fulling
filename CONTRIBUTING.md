@@ -1,33 +1,20 @@
 # Contributing to Fulling
 
-Fulling v3 is building dedicated AI workspaces. Read
-[docs/architecture.md](./docs/architecture.md) before product or architecture
-work.
+Start with [the product contract](docs/data-agent.md), [Rust architecture](docs/architecture.md)
+and [dashboard behavior](docs/design.md). Propose a small end-to-end example
+with expected results and denied cases before changing a data contract.
 
-## Development Setup
+Use conventional commit prefixes. Include the affected policy boundary, sample
+input, expected output and verification steps in the pull request. Use synthetic
+fixtures and never commit provider credentials, private documents or customer data.
 
-Requirements: Node.js 24.18+ with its bundled npm 11, PostgreSQL, and GitHub
-OAuth credentials.
+For Rust workspace changes, run these checks from the workspace root.
 
-```bash
-npm ci
-cp .env.template .env.local
-npm run prisma:migrate
-npm run dev
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
-The baseline migration targets a new or explicitly reset database. There is no
-v2 data migration.
-
-## Before Submitting
-
-- `npm run lint`
-- `npm test`
-- `npm run test:e2e`
-- `npm run build`
-- verify that no browser response or log includes kubeconfig content
-
-Commits use conventional prefixes such as `feat:`, `fix:`, `docs:`, `refactor:`,
-and `chore:`.
-
-Dependency updates follow [the dependency maintenance policy](./docs/dependency-maintenance.md).
+For documentation, validate relative links, JSON examples and Mermaid syntax.
+Keep suggested tuning parameters separate from measured results.
