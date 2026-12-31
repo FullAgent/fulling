@@ -40,7 +40,7 @@ async fn main() -> Result<(), &'static str> {
         .map_err(|_| "Database unavailable")?;
     fulling_api::check_runtime(&pool).await?;
     let backend = Backend::new(
-        pool,
+        pool.clone(),
         &setting("FULLING_ISSUER")?,
         &setting("FULLING_AUDIENCE")?,
     )?;
@@ -67,7 +67,7 @@ async fn main() -> Result<(), &'static str> {
     } else {
         backend
     };
-    let app = backend.app(&base)?;
+    let app = fulling_api::health::attach(backend.app(&base)?, pool);
     if env::var_os("FULLING_TLS_CERT").is_some() || env::var_os("FULLING_TLS_KEY").is_some() {
         let config =
             fulling_api::tls(setting("FULLING_TLS_CERT")?, setting("FULLING_TLS_KEY")?).await?;

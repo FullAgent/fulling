@@ -3,6 +3,7 @@ name = "fulling-api"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "fulling-api"
 
 [dependencies]
 fulling-search={path="../fulling-search"}
@@ -14,7 +15,7 @@ fulling-jobs = { path = "../fulling-jobs" }
 serde = { version = "1", features = ["derive"] }
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 axum = {version="0.8",features=["multipart"]}
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
 serde_json = "1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }

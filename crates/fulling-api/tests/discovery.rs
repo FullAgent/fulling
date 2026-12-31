@@ -112,6 +112,10 @@ async fn discovery() {
         )],
     )
     .unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy_with(sqlx::postgres::PgConnectOptions::new_without_pgpass());
+    pool.close().await;
+    let app = fulling_api::health::attach(app, pool);
     let server = axum_server::from_tcp_rustls(listener, config).unwrap();
     let task = tokio::spawn(server.serve(app.into_make_service()));
     assert!(
@@ -131,6 +135,13 @@ async fn discovery() {
         .add_root_certificate(ca)
         .build()
         .unwrap();
+    for (path, status) in [("/livez", 200), ("/readyz", 503)] {
+        let response = client.get(base.join(path).unwrap()).send().await.unwrap();
+        assert_eq!(response.status(), status);
+        assert!(response.headers().contains_key("x-fulling-revision"));
+        assert!(response.bytes().await.unwrap().is_empty());
+    }
+
     let entry: Value = client
         .get(base.clone())
         .send()
