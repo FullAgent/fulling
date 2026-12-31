@@ -37,6 +37,7 @@ pub enum Failure {
     TooLarge,
     Unresolved,
     Stale,
+    Cas,
     Budget,
 }
 pub trait Authorizer: Send + Sync + 'static {
@@ -66,10 +67,15 @@ async fn diagnostics(mut req: Request, next: Next) -> Response {
                 "UNRESOLVED_PLAN",
                 "Review outstanding fields and resubmit a supported plan.",
             ),
+            Failure::Cas => (
+                409,
+                "CAS_CONFLICT",
+                "Read the latest target, preview a new plan and obtain fresh approval.",
+            ),
             Failure::Stale => (
                 409,
                 "PLAN_STALE",
-                "Inspect the current sources and create a new plan.",
+                "Check the original job first. For new work, preview current sources and renew required approvals.",
             ),
             Failure::Budget => (403, "BUDGET_EXCEEDED", "Check the workspace budget."),
             Failure::Invalid => (401, "UNAUTHENTICATED", "Supply a valid Bearer token."),
@@ -81,7 +87,7 @@ async fn diagnostics(mut req: Request, next: Next) -> Response {
             Failure::Conflict => (
                 409,
                 "IDEMPOTENCY_CONFLICT",
-                "Use the original request content.",
+                "Check the original operation. Replay only its original key and body.",
             ),
             Failure::Expired => (410, "CURSOR_EXPIRED", "Discard pages and rediscover."),
         };

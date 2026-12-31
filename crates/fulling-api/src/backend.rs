@@ -861,6 +861,12 @@ impl Backend {
                 let mut audit = jobs::begin(&self.pool, who.tenant()).await?;
                 let reason = match &e {
                     fi::Error::Auth(a) => *a,
+                    fi::Error::Plan(
+                        plans::Error::TargetChanged
+                        | plans::Error::Conflict
+                        | plans::Error::Expired,
+                    ) => auth::Error::Stale,
+                    fi::Error::Plan(plans::Error::Denied) => auth::Error::Forbidden,
                     fi::Error::Db(_) | fi::Error::Storage => auth::Error::Storage,
                     _ => auth::Error::Invalid,
                 };
@@ -893,7 +899,9 @@ impl From<plans::Error> for Failure {
             plans::Error::Invalid => Self::Argument,
             plans::Error::Budget => Self::Budget,
             plans::Error::Unresolved => Self::Unresolved,
-            plans::Error::Conflict => Self::Conflict,
+            plans::Error::IdempotencyConflict => Self::Conflict,
+            plans::Error::TargetChanged => Self::Cas,
+            plans::Error::Conflict => Self::Stale,
             plans::Error::Expired => Self::Stale,
             plans::Error::Denied => Self::Forbidden,
             _ => Self::Unavailable,

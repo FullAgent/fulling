@@ -207,6 +207,28 @@ async fn lifecycle() {
             .unwrap();
         assert_eq!(n, 0);
         other.rollback().await.unwrap();
+        if i == 3 {
+            // Change the target in this transaction only, then roll back the
+            // fixture and verify the same approval can still be submitted.
+            let mut probe = jobs::begin(&pool, "t").await.unwrap();
+            compare_and_set(
+                &mut probe,
+                "t",
+                "contracts",
+                "2",
+                s.contracts[2].target.as_ref().unwrap(),
+                Some("West"),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                svc.run_plan(&mut probe, &user, "fresh-stale", &run).await,
+                Err(Error::TargetChanged)
+            ));
+            let absent:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM fj_requests WHERE tenant='t' AND key='fresh-stale') AND (SELECT body->>'used' IS NULL FROM fp_plans WHERE tenant='t' AND id=$1)").bind(&run.plan_id).fetch_one(&mut *probe).await.unwrap();
+            assert!(absent);
+            probe.rollback().await.unwrap();
+        }
         if i == 4 {
             sqlx::query("UPDATE fp_plans SET body=jsonb_set(body,'{approvals,Cost,expires}',to_jsonb('2000-01-01T00:00:00Z'::text)) WHERE id=$1").bind(&run.plan_id).execute(&owner).await.unwrap();
             let mut tx = jobs::begin(&pool, "t").await.unwrap();
@@ -264,6 +286,19 @@ async fn lifecycle() {
 
         if i == 3 {
             let mut t = jobs::begin(&pool, "t").await.unwrap();
+            let replay = svc.run_plan(&mut t, &user, "r3", &run).await.unwrap();
+            assert!(!replay.fresh);
+            assert_eq!(replay.id, lease.id);
+            let changed = Run {
+                replay_mode: Some("deterministic".into()),
+                plan_id: run.plan_id.clone(),
+                digest: run.digest.clone(),
+                approval_id: run.approval_id.clone(),
+            };
+            assert!(matches!(
+                svc.run_plan(&mut t, &user, "r3", &changed).await,
+                Err(Error::IdempotencyConflict)
+            ));
             let released = svc
                 .release_job(&mut t, &user, &run.plan_id, &lease.id)
                 .await
