@@ -191,3 +191,17 @@ acceptance cases.
   concurrent workloads before choosing a partitioning strategy.
 
 [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+
+## Run the Rust example
+
+With stable Rust and Cargo installed, run the synthetic renewal example locally.
+
+```sh
+cargo run --locked -p fulling-renewals
+cargo test --locked --workspace
+```
+
+The example consumes a pre-authorized in-memory snapshot. It groups contracts
+by region and currency, keeps source IDs and flags ambiguous matches within
+the allowed region. Unresolved regions are excluded. It illustrates the
+calculation only. Persistence, authorization, model calls and UI are planned.
