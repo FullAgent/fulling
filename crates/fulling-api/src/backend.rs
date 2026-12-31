@@ -912,6 +912,7 @@ impl Backend {
                         #[serde(deny_unknown_fields)]
                         struct RequestBody {
                             intent: String,
+                            inference: Option<plans::Run>,
                             resource_ids: Vec<String>,
                         }
                         let req: RequestBody = parse(&body)?;
@@ -925,7 +926,7 @@ impl Backend {
                             resource_ids,
                         };
                         c.prepare(&mut tx, &input.resource_ids).await?;
-                        svc.create_plan(&mut tx, &who, &key, &input)
+                        svc.plan_http(&self.pool, &mut tx, &who, &key, &input, req.inference)
                             .await
                             .map_err(fi::Error::Plan)
                     }
@@ -1008,6 +1009,7 @@ impl From<plans::Error> for Failure {
         match e {
             plans::Error::Revision => Self::Revision,
             plans::Error::Invalid => Self::Argument,
+            plans::Error::Inference => Self::Inference,
             plans::Error::Budget => Self::Budget,
             plans::Error::Unresolved => Self::Unresolved,
             plans::Error::IdempotencyConflict => Self::Conflict,

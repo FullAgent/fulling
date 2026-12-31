@@ -26,4 +26,4 @@ chrono = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json","rustls-tls"] }
 
 [features]
-offline=["fulling-ingest/offline"]
+offline=["fulling-plans/offline","fulling-ingest/offline"]

@@ -1666,7 +1666,19 @@
         "type": "object",
         "properties": {
           "intent": {
-            "type": "string"
+            "type": "string",
+            "description": "Expiry example 帮我列出合同到期日期从晚到早 with one contract source. Regional example 请按地区和币种汇总下季度合同金额 with contracts and customers. Only approved vocabulary is allowed. INFERENCE_UNAVAILABLE (503) when disabled."
+          },
+          "inference": {
+            "description": "If steps[0].op is classify_read, never run that draft. Obtain independent plans.cost approval via approvePlan, read getPlan as executor and repeat createPlan with original intent and sources, a new idempotency key and this ticket. Review the new plan separately before runPlan.",
+            "type": "object",
+            "properties": {
+              "plan_id": { "type": "string" },
+              "digest": { "type": "string" },
+              "approval_id": { "type": "string" }
+            },
+            "additionalProperties": false,
+            "required": ["plan_id", "digest", "approval_id"]
           },
           "resource_ids": {
             "type": "array",

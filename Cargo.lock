@@ -632,6 +632,7 @@ dependencies = [
  "fulling-auth",
  "fulling-jobs",
  "fulling-renewals",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",

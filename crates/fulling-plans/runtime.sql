@@ -6,3 +6,4 @@ GRANT SELECT, INSERT ON fp_keys TO fulling_runtime;
 GRANT SELECT, INSERT, UPDATE(body) ON fp_boards TO fulling_runtime;
 GRANT SELECT, INSERT, UPDATE(due,state,latest) ON fp_flows TO fulling_runtime;
 GRANT SELECT, INSERT ON fp_batches TO fulling_runtime;
+GRANT SELECT, INSERT, UPDATE(status,tokens) ON fp_calls TO fulling_runtime;

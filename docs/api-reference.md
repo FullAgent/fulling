@@ -244,3 +244,16 @@ read、write、manage 独立授予。省略 columns 或 where 分别表示申请
 | 500 | INTERNAL | 保留请求 ID，按 retryable 判断 |
 
 接入验收应覆盖两个身份读取同一看板、重复提交写入、执行中撤权、过期计划、跨租户 ID、截断结果及缺失证据。调用方不得通过重试、缓存或传递历史结果扩大权限。
+
+<a id="gateway"></a>
+## 服务端自然语言分析
+
+从入口发现 createPlan。一个合同来源可请求“帮我列出合同到期日期从晚到早”，合同和客户两个来源可请求“请按地区和币种汇总下季度合同金额”。现有确定性指令不外发。其他意图仅允许受控中文分析词汇，最多 240 UTF-8 字节，出现姓名、编号等词表外内容即拒绝。模型只收到固定分类说明和通过检查的意图，不接收来源标识、数据行或证据。调用方仍需核对业务语义。
+
+1. 首次 createPlan 返回 steps[0].op 为 classify_read 时，先停下。该预览只用于审批外发，不能 runPlan。人工审核意图、来源版本、目的、模型、费用上限及目标站点。审批人须在 fp_people 登记，独立于执行链，具备来源和依赖读取权限及 plans.cost 管理权限，与写入和调度审批分离。
+2. 人工 getPlan 后用 plan_id 与 digest 调 approvePlan。预览 30 分钟过期，批准最多 10 分钟。执行者 getPlan 取得 approval_id，用新幂等键再次 createPlan，保留原始参数并增加 inference 对象，包含 plan_id、digest、approval_id。相同审批重放返回已有计划或拒绝，失败后需重新规划审批。
+3. 模型候选只允许单字段 op，单来源 earliest_first 或 latest_first，双来源 regional_total。服务端重新检查授权并生成独立只读计划。核对新摘要、算子、假设和费用后按原协议 runPlan、getJob、listRows、getEvidence。外发审批不能用于运行。
+
+配置见 [env.example](../crates/fulling-api/env.example)。普通构建仅允许指定 HTTPS 站点，追加 /chat/completions，禁重定向、代理和自动重试。运行时注入约定为 fulling-secrets 的 OPENAI_API_KEY，密钥名 fulling-v1，存在性未核实。仅 FULLING_EGRESS_TENANT 指定租户可外发。须先核实模型最坏计费量不超过每次 2048 token（输出上限 64）及最高含税单价，再设置每 token 上界 FULLING_MAX_UNITS_PER_TOKEN 和该租户累计总额度 FULLING_TENANT_UNITS，均为正整数微美元。缺配置或上游故障返回 503 INFERENCE_UNAVAILABLE，额度不足返回 403 BUDGET_EXCEEDED。每次先永久预留 2048 倍单价，不自动退款或重置。响应上限 16 KiB，总超时 5 秒。fp_calls 记录审批草稿、请求号、预留、状态与可验证用量。reserved 表示结果未知，禁止自动重发。
+
+仓库根目录运行 `sh crates/fulling-api/tests/p1.sh --gateway`。需 Rust 1.96.0、PostgreSQL 工具、OpenSSL 和 curl。脚本创建独立 Unix socket 集群及受限角色、临时 CA、HTTPS 18529 和仅 offline 构建支持的回环模拟 19229。writer 提交，cost 审批外发，manager 审批写入和调度。退出自动停止并清理。模拟采用 qwen-flash，每 token 1 测试单位，总额 10240 测试单位，未采用目录报价。去掉 --gateway 运行未配置回归。真实网关连通、真实费率与真实业务验收均未验证。
