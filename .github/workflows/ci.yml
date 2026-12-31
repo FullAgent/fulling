@@ -1,79 +1,13 @@
-name: CI
-
-on:
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened]
-
+name: Rust
+on: [push, pull_request]
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  NODE_VERSION: "24.18.0"
-  NEXT_TELEMETRY_DISABLED: 1
-  DATABASE_URL: postgresql://postgres:postgres@localhost:5432/fulling_test
-  BETTER_AUTH_URL: http://127.0.0.1:3000
-  BETTER_AUTH_SECRET: ci-better-auth-secret-at-least-32-characters
-  GITHUB_CLIENT_ID: test-github-client-id
-  GITHUB_CLIENT_SECRET: test-github-client-secret
-
 jobs:
-  lint-test-build:
-    name: Lint, Test, Build
+  check:
     runs-on: ubuntu-latest
-
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_DB: fulling_test
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_USER: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d fulling_test"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Audit production dependencies
-        run: npm run audit:prod
-
-      - name: Audit all dependencies
-        run: npm run audit
-
-      - name: Deploy database baseline
-        run: npm run prisma:migrate
-
-      - name: Run linter
-        run: npm run lint
-
-      - name: Run tests
-        run: npm test
-
-      - name: Install Playwright Chromium
-        run: npm exec -- playwright install --with-deps chromium
-
-      - name: Run browser tests
-        run: npm run test:e2e
-
-      - name: Build project
-        run: npm run build
+      - uses: actions/checkout@v4
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
