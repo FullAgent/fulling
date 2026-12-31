@@ -12,7 +12,7 @@ Ask a question across contracts, spreadsheets and database tables. Trace each
 answer back to its sources, refine the calculation in plain language, then
 save it as a dashboard or a scheduled data workflow.
 
-> **Design stage.** The API is a draft. The HTTP server is not implemented yet.
+> **Unreleased V1.** [Run HTTPS discovery locally](crates/fulling-api/README.md). Anonymous bootstrap works. Protected discovery requires an injected authorizer and defaults to denial. Business workflows below describe the target contract.
 > [Product specification (中文)](docs/data-agent.md) · [Architecture](docs/architecture.md) · [Dashboard design](docs/design.md)
 
 [Example](#from-contracts-to-a-dashboard) · [Architecture](#architecture) · [Indexing](#understanding-data-at-ingestion) · [Retrieval](#finding-evidence-and-computing-results) · [Permissions](#permissions-and-sharing)
