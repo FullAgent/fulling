@@ -1,15 +1,6 @@
-use fulling_api::{Access, Authorizer, Failure, router};
+use fulling_api::backend::Backend;
 use sqlx::postgres::PgPoolOptions;
 use std::{env, net::SocketAddr};
-use uuid::Uuid;
-
-struct Deny;
-impl Authorizer for Deny {
-    async fn verify(&self, _: &str, _: Uuid) -> Result<Access, Failure> {
-        Err(Failure::Invalid)
-    }
-}
-
 fn setting(name: &'static str) -> Result<String, &'static str> {
     env::var(name)
         .ok()
@@ -23,7 +14,7 @@ async fn main() -> Result<(), &'static str> {
         .parse()
         .map_err(|_| "Invalid FULLING_BIND_ADDR")?;
     let base = setting("FULLING_PUBLIC_BASE_URL")?;
-    let app = router(&base, Deny, vec![])?;
+    fulling_api::public_url(&base)?;
     let oss = [
         "FULLING_OSS_ENDPOINT",
         "FULLING_OSS_REGION",
@@ -41,6 +32,12 @@ async fn main() -> Result<(), &'static str> {
         .await
         .map_err(|_| "Database unavailable")?;
     fulling_api::check_runtime(&pool).await?;
+    let app = Backend::new(
+        pool,
+        &setting("FULLING_ISSUER")?,
+        &setting("FULLING_AUDIENCE")?,
+    )?
+    .app(&base)?;
     if env::var_os("FULLING_TLS_CERT").is_some() || env::var_os("FULLING_TLS_KEY").is_some() {
         let config =
             fulling_api::tls(setting("FULLING_TLS_CERT")?, setting("FULLING_TLS_KEY")?).await?;

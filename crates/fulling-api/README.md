@@ -1,25 +1,88 @@
-# HTTPS discovery (#207, #213, #214)
+# P0 HTTPS service
 
-Use Rust 1.96, OpenSSL 3 and a fresh isolated PostgreSQL 16+ cluster. The binary
-does no DDL. Only the anonymous GET works until an Authorizer is installed.
-The HTTPS integration test injects a test policy and checks revocation.
-No upload route exists even if OSS settings are supplied.
+This implements discovery, policy creation, lookup and deletion, job polling,
+owner cancellation and authorized result pages. See the [API contract](../../docs/api-reference.md).
+Only discovery is anonymous. The server does no DDL. There are no test
+routes, default credentials, ingestion, planning, scheduling or model calls.
+OSS settings are validated for completeness but uploads remain disabled.
 
-## Local verification
+## Reproduce on a clean local workspace
 
-As a separate owner in psql on your private cluster, use a generated random
-password from a password manager with the interactive password command.
-Keep passwords out of shell history. A private PostgreSQL socket inside a
-mode 0700 directory with TCP disabled can also use local trust for tests.
+Use Rust 1.96, PostgreSQL 16+ binaries and OpenSSL 3 on PATH. Run as a normal
+user from the repository root with a free loopback port 8443. Use a fresh
+shell with tracing disabled. The example requires a disposable private
+socket directory, TCP disabled, a fresh owner cluster and port 55213.
+Local trust is confined to this private directory. Do not reuse this setup
+for a shared database.
+
+```sh
+set -eu
+umask 077
+cargo +1.96.0 build --locked -p fulling-api --bins --examples
+set -a
+. crates/fulling-api/env.example
+set +a
+export FULLING_TEST_SOCKET=$(mktemp -d /tmp/f213.XXXXXX)
+d=$FULLING_TEST_SOCKET
+export PGDATA="$d/db"
+initdb -U owner -A trust -E UTF8 --locale=C
+pg_ctl -l "$d/pg.log" -o "-k $d -p 55213 -h ''" start
+(cd "$d" && sh "$OLDPWD/crates/fulling-api/tests/ca.sh")
+export FULLING_TLS_CERT="$d/server.pem" FULLING_TLS_KEY="$d/server.key"
+export SSL_CERT_FILE="$d/ca.pem"
+export DATABASE_URL="postgresql://fulling_runtime@localhost:55213/postgres?host=$d"
+target/debug/examples/local
+target/debug/fulling-api >"$d/http.log" 2>&1 &
+server=$!
+curl --retry 5 --retry-connrefused --cacert "$SSL_CERT_FILE" -fsS "$FULLING_PUBLIC_BASE_URL"
+```
+
+The test CA lasts one day. Only the process trusts its public certificate.
+The fixture initializes migrations twice and checks all three versions.
+It creates separate owner, HTTP and worker roles. Runtime receives no
+schema privileges beyond usage. The worker uses the Rust queue to publish a
+five-row incomplete dataset ds with one evidence reference ev to source doc,
+plus a queued job for cancellation in each tenant. The producer is a local
+example because POST /runs is future work.
+
+The file `$d/fixtures` is created mode 0600. It contains 30-minute tokens
+named tenant_a_reader, tenant_a_writer, tenant_a_manager and the equivalent
+tenant_b names. Job IDs use suffixes published and pending. Do not print
+or commit the file. The reader has full read on ds, doc and ev. The writer
+has write only on ds. The manager has manage and a separate delegable read
+on ds. Management alone confers no data access. For a manual discovery check
+use a shell builtin and stdin, keeping the token out of command arguments.
+
+```sh
+. "$d/fixtures"
+printf 'Authorization: Bearer %s\n' "$tenant_a_reader" |
+  curl --cacert "$SSL_CERT_FILE" -fsS -H @- "${FULLING_PUBLIC_BASE_URL}capabilities"
+```
+
+Restart without re-running the initializer. Run the destructive live test
+once per fresh fixture. It cancels the queued job and revokes then restores
+read access in tenant_a. Earlier snapshots remain invalid.
+
+```sh
+kill "$server"
+wait "$server" || true
+target/debug/fulling-api >"$d/restart.log" 2>&1 &
+server=$!
+curl --retry 5 --retry-connrefused --cacert "$SSL_CERT_FILE" -fsS "$FULLING_PUBLIC_BASE_URL"
+cargo +1.96.0 test --locked -p fulling-api --test live -- --ignored
+kill "$server"
+wait "$server" || true
+pg_ctl -D "$d/db" stop
+case "$d" in /tmp/f213.??????) rm -rf -- "$d" ;; esac
+```
+
+Exit this temporary shell to discard fixture variables. For the other
+explicit PostgreSQL tests see [auth](../fulling-auth/README.md) and
+[jobs](../fulling-jobs/README.md). The connection reuse test takes an
+isolated database with a separate api213 LOGIN role. As owner run
 
 ```sql
-CREATE ROLE api213 LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
-\password api213
-CREATE DATABASE api213;
-\connect api213
-REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-GRANT CONNECT ON DATABASE api213 TO api213;
--- Only for the explicitly invoked connection reuse test
+CREATE ROLE api213 LOGIN NOSUPERUSER NOBYPASSRLS;
 CREATE TABLE probe(tenant_id text);
 INSERT INTO probe VALUES ('a'),('b');
 ALTER TABLE probe ENABLE ROW LEVEL SECURITY;
@@ -27,46 +90,31 @@ CREATE POLICY tenant ON probe USING (tenant_id=nullif(current_setting('app.tenan
 GRANT SELECT ON probe TO api213;
 ```
 
-From the repository root, inject DATABASE_URL via a protected environment
-using the runtime role. For the private socket example use
-`postgresql://api213@localhost:55213/api213?host=/absolute/private/socket/dir`.
-The process rejects table ownership and privileged database roles.
+Point FULLING_TEST_DATABASE_URL at this database as api213 and run
+`cargo +1.96.0 test -p fulling-api --test postgres -- --ignored`.
 
-```sh
-set -a
-. crates/fulling-api/env.example
-set +a
-# Inject DATABASE_URL here, after loading the empty template.
-certs=$(mktemp -d)
-(cd "$certs" && sh "$OLDPWD/crates/fulling-api/tests/ca.sh")
-export FULLING_TLS_CERT="$certs/server.pem" FULLING_TLS_KEY="$certs/server.key"
-cargo +1.96.0 test --workspace
-FULLING_TEST_DATABASE_URL="$DATABASE_URL" cargo +1.96.0 test -p fulling-api --test postgres -- --ignored
-cargo +1.96.0 run -p fulling-api &
-server=$!
-# Once ready, expect 200 then 401
-curl --cacert "$certs/ca.pem" -i "$FULLING_PUBLIC_BASE_URL"
-curl --cacert "$certs/ca.pem" -i "${FULLING_PUBLIC_BASE_URL}capabilities"
-kill "$server"
-```
+## Deployment boundary (cloud untested)
 
-Delete the temporary certificate directory after testing. Never install its
-CA globally. The public URL must be canonical HTTPS with a trailing slash,
-ASCII unreserved path segments and no userinfo, query or fragment.
+Use fulling_api::backend::migrate as migration owner with a protected
+search path. The embedded sqlx migrations use 206001, 207001 and 210001.
+Provision a separate login without ownership, inherited owner rights,
+superuser, schema creation, role creation, database creation or BYPASSRLS.
+Use [auth grants](../fulling-auth/runtime.sql) excluding auth_chain and
+[HTTP grants](runtime.sql). The worker needs auth_chain and separate queue
+grants. Issue tokens through the trusted provisioning library only.
 
-## Cloud deployment boundary (untested)
+Set FULLING_ISSUER and FULLING_AUDIENCE explicitly. Inject DATABASE_URL
+and keys via protected runtime configuration. Use verified database TLS.
+Terminate HTTPS directly with FULLING_TLS_CERT and FULLING_TLS_KEY, or omit
+both and bind only 127.0.0.1:8080 behind a same-host TLS gateway preserving
+the full path. Set FULLING_PUBLIC_BASE_URL to a canonical HTTPS directory
+with trailing slash. Never log headers, queries, policy literals or bodies.
 
-Terminate TLS at a trusted same-host gateway, preserve the full path, omit
-both TLS variables and bind only 127.0.0.1:8080 behind it. Set the external
-HTTPS directory explicitly. Never log headers, query strings or payloads.
-Use protected secret injection and verified database TLS. Keep schema
-ownership and migrations separate. Grant runtime roles only required DML.
-Supply all five OSS variables together or leave all empty.
-
-Register handlers by contract operationId in fulling_api::router. Each
-handler must match the documented HTTP method, authorize each target and
-revalidate in the transaction before release. Access contains verified
-tenant, subject and candidate operations. Ignore identity from request data.
-The middleware strips credentials, refreshes authorization and refuses
-changed access before returning a buffered response. Avoid streaming
-protected data without additional per-batch checks.
+Capabilities are candidates. Each registered handler must authorize its
+target inside a tenant transaction and check before release. Results require
+the original actor and full read on the entire manifest including every
+evidence ID. Producers must bind all source versions, immutable query digest,
+credential ID and dataset to the trusted Manifest. A partial grant never
+releases a subset or count. Current implementation scans scopes on discovery
+and revalidation and checks evidence for the entire snapshot per page.
+Large-scale performance, retention cleanup and cloud rollout remain untested.

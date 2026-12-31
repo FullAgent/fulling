@@ -154,7 +154,7 @@ pub struct Version {
     pub scope_hash: [u8; 32],
     binding: [u8; 32],
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Identity {
     tenant: String,
     chain: Vec<String>,
@@ -579,9 +579,9 @@ impl Auth {
         command: Command<'_>,
     ) -> Result<Grant> {
         let op = match command {
-            Command::Create(_) => Operation::CreatePolicy,
+            Command::Create(_) | Command::ReplayCreate(_) => Operation::CreatePolicy,
             Command::Get(_) => Operation::GetPolicy,
-            Command::Delete(_) => Operation::DeletePolicy,
+            Command::Delete(_) | Command::ReplayDelete(_) => Operation::DeletePolicy,
         };
         let mut target = None;
         let mut version = None;
@@ -589,7 +589,8 @@ impl Auth {
             self.lock(tx, w, true).await?;
             let (id, p) = match command {
                 Command::Create(p) => (String::new(), p.clone()),
-                Command::Get(id) | Command::Delete(id) => {
+                Command::ReplayDelete(g) => (g.id.clone(), g.policy.clone()),
+                Command::Get(id) | Command::ReplayCreate(id) | Command::Delete(id) => {
                     let Json(p) = sqlx::query_scalar::<_, Json<Policy>>(
                         "SELECT policy FROM auth_policies WHERE tenant_id=$1 AND id=$2",
                     )
@@ -654,6 +655,9 @@ impl Auth {
                         return Err(Error::Forbidden);
                     }
                     return insert(tx, w.tenant(), &p, false).await;
+                }
+                if matches!(command, Command::ReplayDelete(_) | Command::ReplayCreate(_)) {
+                    return Ok(Grant { id, policy: p });
                 }
                 let n = sqlx::query(
                     "DELETE FROM auth_policies WHERE tenant_id=$1 AND id=$2 AND NOT delegable",
@@ -722,6 +726,8 @@ pub enum Command<'a> {
     Create(&'a Policy),
     Get(&'a str),
     Delete(&'a str),
+    ReplayDelete(&'a Grant),
+    ReplayCreate(&'a str),
 }
 async fn bump(tx: &mut Tx<'_>, tenant: &str, p: &Policy) -> Result<()> {
     sqlx::query(

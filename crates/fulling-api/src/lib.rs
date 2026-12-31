@@ -1,3 +1,4 @@
+pub mod backend;
 use axum::{
     Json, Router,
     extract::Request,
@@ -16,6 +17,8 @@ const CORE: [&str; 3] = ["getEntry", "getCapabilities", "getOpenAPI"];
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Access {
+    pub revision: [u8; 32],
+    pub identity: Option<fulling_auth::Identity>,
     pub tenant: String,
     pub subject: String,
     /// Candidate operation IDs after delegation and caller-type restrictions.
@@ -28,6 +31,9 @@ pub enum Failure {
     Unavailable,
     Missing,
     Method,
+    Argument,
+    Conflict,
+    Expired,
 }
 pub trait Authorizer: Send + Sync + 'static {
     fn verify(
@@ -55,9 +61,17 @@ async fn diagnostics(mut req: Request, next: Next) -> Response {
             Failure::Unavailable => (503, "UNAVAILABLE", "Retry after a delay."),
             Failure::Missing => (404, "NOT_FOUND", "Check the discovered path."),
             Failure::Method => (405, "INVALID_ARGUMENT", "Check the discovered method."),
+            Failure::Argument => (400, "INVALID_ARGUMENT", "Check request parameters."),
+            Failure::Conflict => (
+                409,
+                "IDEMPOTENCY_CONFLICT",
+                "Use the original request content.",
+            ),
+            Failure::Expired => (410, "CURSOR_EXPIRED", "Discard pages and rediscover."),
         };
         eprintln!("request_id={id} status={status} code={code}");
-        r=(StatusCode::from_u16(status).unwrap(),Json(json!({"code":code,"message":message,"request_id":id.to_string(),"retryable":status==503}))).into_response();
+        let error = json!({"code":code,"message":message,"request_id":id.to_string(),"retryable":status==503});
+        r = (StatusCode::from_u16(status).unwrap(), Json(error)).into_response();
         if status == 401 {
             r.headers_mut()
                 .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
@@ -226,10 +240,18 @@ pub fn router(
     let root = url.path().to_owned();
     let anonymous = root.clone();
     let version = doc["info"]["version"].clone();
-    let app=app.route(&root,get(move ||async move{Json(entry)}))
- .route(&format!("{prefix}/openapi.json"),get(move |axum::Extension(a):axum::Extension<Access>|async move{Json(spec_for(doc,&a))}))
- .route(&format!("{prefix}/capabilities"),get(move |axum::Extension(a):axum::Extension<Access>|async move{Json(json!({"workspace_id":a.tenant,"operations":a.operations,"max_upload_bytes":0,"version":version}))}))
- .fallback(||async{Failure::Missing}).method_not_allowed_fallback(||async{Failure::Method});
+    let capabilities = move |axum::Extension(a): axum::Extension<Access>| async move {
+        Json(json!({"workspace_id":a.tenant,"operations":a.operations,
+                   "max_upload_bytes":0,"version":version}))
+    };
+    let specification =
+        move |axum::Extension(a): axum::Extension<Access>| async move { Json(spec_for(doc, &a)) };
+    let app = app
+        .route(&root, get(move || async move { Json(entry) }))
+        .route(&format!("{prefix}/openapi.json"), get(specification))
+        .route(&format!("{prefix}/capabilities"), get(capabilities))
+        .fallback(|| async { Failure::Missing })
+        .method_not_allowed_fallback(|| async { Failure::Method });
     let layer = middleware::from_fn(move |mut req: Request, next: Next| {
         let auth = auth.clone();
         let public = req.uri().path() == anonymous && req.method() == "GET";
@@ -268,8 +290,10 @@ pub fn router(
             access.operations.retain(|k| enabled.contains(k));
             access.operations.extend(CORE.map(String::from));
             req.extensions_mut().insert(access);
+            let read = req.method().is_safe();
             let response = next.run(req).await;
-            if first != auth.verify(&token, id).await? {
+            let current = auth.verify(&token, id).await?;
+            if first.identity != current.identity || (read && first != current) {
                 return Err(Failure::Forbidden);
             }
             Ok(response)

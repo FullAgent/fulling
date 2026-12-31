@@ -18,6 +18,8 @@ impl Authorizer for Policy {
     async fn verify(&self, b: &str, _: Uuid) -> Result<Access, Failure> {
         match b {
             "test" => Ok(Access {
+                identity: None,
+                revision: [0; 32],
                 tenant: "tenant".into(),
                 subject: "subject".into(),
                 operations: if self.0.load(Ordering::SeqCst) {

@@ -340,6 +340,17 @@ pub async fn list_rows(
     cursor: Option<&str>,
     limit: Option<i64>,
 ) -> Result<Value> {
+    list_rows_at(tx, g, dataset, cursor, limit, None).await
+}
+
+pub async fn list_rows_at(
+    tx: &mut Tx<'_>,
+    g: &Grant<'_>,
+    dataset: &str,
+    cursor: Option<&str>,
+    limit: Option<i64>,
+    expected_version: Option<&str>,
+) -> Result<Value> {
     g.require(Action::Rows(dataset))?;
     let limit = limit.unwrap_or(20);
     if !(1..=100).contains(&limit) {
@@ -352,6 +363,9 @@ pub async fn list_rows(
         (sqlx::query_scalar("SELECT version FROM fj_versions WHERE tenant=$1 AND dataset=$2 ORDER BY seq DESC LIMIT 1")
  .bind(g.tenant).bind(dataset).fetch_optional(&mut **tx).await?.ok_or(Error::Missing)?,0)
     };
+    if expected_version.is_some_and(|v| v != version) {
+        return Err(Error::Expired);
+    }
     let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM fj_jobs WHERE tenant=$1 AND id=$2 AND actor=$3 AND generation=$4 AND state='succeeded')")
  .bind(g.tenant).bind(&version).bind(g.actor).bind(g.generation).fetch_one(&mut **tx).await?;
     if !allowed {
