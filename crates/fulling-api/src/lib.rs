@@ -30,6 +30,8 @@ pub enum Failure {
     Forbidden,
     Unavailable,
     Inference,
+    Recorded(fulling_plans::CallState, Uuid),
+    Attempt(fulling_plans::CallState, Uuid),
     Missing,
     Method,
     Argument,
@@ -60,7 +62,9 @@ impl IntoResponse for Failure {
 async fn diagnostics(mut req: Request, next: Next) -> Response {
     let id = Uuid::new_v4();
     req.extensions_mut().insert(id);
-    let mut r = next.run(req).await;
+    finalize(id, next.run(req).await)
+}
+fn finalize(id: Uuid, mut r: Response) -> Response {
     if let Some(f) = r.extensions().get::<Failure>() {
         let (status, code, message) = match f {
             Failure::TooLarge => (413, "FILE_TOO_LARGE", "Check the upload limit."),
@@ -82,6 +86,25 @@ async fn diagnostics(mut req: Request, next: Next) -> Response {
             Failure::Budget => (403, "BUDGET_EXCEEDED", "Check the workspace budget."),
             Failure::Invalid => (401, "UNAUTHENTICATED", "Supply a valid Bearer token."),
             Failure::Forbidden => (403, "FORBIDDEN", "Check current access and rediscover."),
+            Failure::Recorded(state, _) | Failure::Attempt(state, _) => {
+                use fulling_plans::CallState::*;
+                let code = match state {
+                    Unknown => "INFERENCE_OUTCOME_UNKNOWN",
+                    Failed => "INFERENCE_FAILED",
+                    NotCommitted => "INFERENCE_NOT_COMMITTED",
+                    InProgress => "INFERENCE_IN_PROGRESS",
+                    Succeeded => "INFERENCE_COMPLETED",
+                };
+                (
+                    if matches!(f, Failure::Attempt(..)) {
+                        503
+                    } else {
+                        409
+                    },
+                    code,
+                    state.message(),
+                )
+            }
             Failure::Inference => (
                 503,
                 "INFERENCE_UNAVAILABLE",
@@ -100,13 +123,17 @@ async fn diagnostics(mut req: Request, next: Next) -> Response {
             Failure::Expired => (410, "CURSOR_EXPIRED", "Discard pages and rediscover."),
         };
         eprintln!("request_id={id} status={status} code={code}");
-        let error = json!({"code":code,"message":message,"request_id":id.to_string(),"retryable":status==503});
+        let retryable = status == 503 && !matches!(f, Failure::Attempt(..));
+        let mut error = json!({"code":code,"message":message,"request_id":id.to_string(),"retryable":retryable});
+        if let Failure::Recorded(state, reference) | Failure::Attempt(state, reference) = f {
+            error["details"] = state.details(*reference);
+        }
         r = (StatusCode::from_u16(status).unwrap(), Json(error)).into_response();
         if status == 401 {
             r.headers_mut()
                 .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
         }
-        if status == 503 {
+        if retryable {
             r.headers_mut()
                 .insert(header::RETRY_AFTER, "1".parse().unwrap());
         }
@@ -330,10 +357,13 @@ pub fn router(
             access.operations.extend(CORE.map(String::from));
             req.extensions_mut().insert(access);
             let read = req.method().is_safe();
-            let response = next.run(req).await;
+            let mut response = next.run(req).await;
             let current = auth.verify(&token, id).await?;
             if first.identity != current.identity || (read && first != current) {
                 return Err(Failure::Forbidden);
+            }
+            if let Some(plan) = response.extensions_mut().remove::<backend::PlanDelivery>() {
+                return plan.release(&current, id).await;
             }
             Ok(response)
         }
@@ -367,5 +397,50 @@ fn upload_limit(ids: &BTreeSet<String>) -> usize {
         fulling_ingest::LIMIT
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use fulling_plans::CallState;
+    #[tokio::test]
+    async fn recorded_outcomes_never_advise_automatic_retry() {
+        let reference = Uuid::new_v4();
+        for (failure, status, code) in [
+            (
+                Failure::Recorded(CallState::Unknown, reference),
+                409,
+                "INFERENCE_OUTCOME_UNKNOWN",
+            ),
+            (
+                Failure::Attempt(CallState::Unknown, reference),
+                503,
+                "INFERENCE_OUTCOME_UNKNOWN",
+            ),
+            (
+                Failure::Recorded(CallState::NotCommitted, reference),
+                409,
+                "INFERENCE_NOT_COMMITTED",
+            ),
+            (
+                Failure::Attempt(CallState::Failed, reference),
+                503,
+                "INFERENCE_FAILED",
+            ),
+        ] {
+            let r = finalize(Uuid::new_v4(), failure.into_response());
+            assert_eq!(r.status(), status);
+            assert!(!r.headers().contains_key(header::RETRY_AFTER));
+            let data = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+            let v: Value = serde_json::from_slice(&data).unwrap();
+            assert_eq!(v["code"], code);
+            assert_eq!(v["retryable"], false);
+            assert_eq!(v["details"]["reference"], reference.to_string());
+            assert!(v["message"].as_str().unwrap().contains("another charge"));
+        }
+        let r = finalize(Uuid::new_v4(), Failure::Unavailable.into_response());
+        assert_eq!(r.status(), 503);
+        assert!(r.headers().contains_key(header::RETRY_AFTER));
     }
 }

@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 mod gateway;
+pub use gateway::CallState;
 enum Planning<'a> {
     Local,
     Discover,
@@ -28,6 +29,8 @@ pub enum Error {
     Unresolved,
     Budget,
     Inference,
+    CallFailed(CallState, Uuid),
+    CallRecorded(CallState, Uuid),
     Storage,
     Lease,
 }
@@ -867,7 +870,7 @@ impl Service<'_> {
         Ok(p.render(a, true))
     }
     pub async fn get_plan(&self, tx: &mut Tx<'_>, who: &Identity, id: &str) -> Result<Value> {
-        let mut p = load(tx, who.tenant(), id).await?;
+        let (mut p, call) = gateway::read_plan(tx, who.tenant(), id).await?;
         let owner = self.auth.resume_job(tx, who.tenant(), p.credential).await?;
         let (a, s) = self.analyze(tx, &owner, &mut p).await?;
         if who.credential() != p.credential {
@@ -890,7 +893,11 @@ impl Service<'_> {
         if !p.expired() {
             self.verify(tx, who.tenant(), &p, &s).await?
         }
-        Ok(p.render(a, who.credential() == p.credential))
+        let mut view = p.render(a, who.credential() == p.credential);
+        if let Some((state, reference)) = call {
+            state.annotate(&mut view, reference)?;
+        }
+        Ok(view)
     }
     pub async fn approve_plan(
         &self,

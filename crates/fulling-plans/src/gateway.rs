@@ -1,6 +1,86 @@
 use super::*;
 use std::env;
 
+/// A reservation is durable, but ownership of the active call lasts only
+/// through the plan transaction. No clock or process-local lease can make a
+/// reservation spendable again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallState {
+    InProgress,
+    Unknown,
+    Failed,
+    NotCommitted,
+    Succeeded,
+}
+
+impl CallState {
+    fn classify(status: &str, active: bool, used: bool) -> Self {
+        if used {
+            return Self::Succeeded;
+        }
+        if active {
+            return Self::InProgress;
+        }
+        match status {
+            "validated" => Self::NotCommitted,
+            "limited" | "upstream" | "invalid" | "malformed" | "truncated" | "oversize"
+            | "usage" | "config" => Self::Failed,
+            // Includes legacy reserved rows, transport loss and unknown future statuses.
+            _ => Self::Unknown,
+        }
+    }
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::InProgress=>"Call in progress. Check getPlan. Do not resubmit.",
+            Self::Unknown=>"Outcome unknown. Do not retry. Reconcile the call reference before any new application. A new draft may incur another charge.",
+            Self::NotCommitted=>"Response validated but plan not committed. Do not retry. Reconcile the call reference. A new draft may incur another charge.",
+            Self::Failed=>"Call failed. Do not retry. Reconcile the call reference. A new draft may incur another charge.",
+            Self::Succeeded=>"Plan committed. Use the original request to retrieve it while authorized.",
+        }
+    }
+    pub fn details(self, reference: Uuid) -> Value {
+        json!({"state":self,"reference":reference,"retryable":false,"message":self.message()})
+    }
+    pub(super) fn annotate(self, view: &mut Value, reference: Uuid) -> Result<()> {
+        let fields = view.as_object_mut().ok_or(Error::Storage)?;
+        fields.remove("approval_id");
+        fields.remove("approval_expires_at");
+        fields.insert("approval_status".into(), json!("consumed"));
+        fields.insert("inference_call".into(), self.details(reference));
+        Ok(())
+    }
+}
+
+// Read the committed draft and ledger in one snapshot without waiting on the
+// caller's FOR UPDATE lock. Mutations still serialize on that row. A shared
+// lock, when acquired, prevents dispatch between this check and the snapshot.
+pub(super) async fn read_plan(
+    tx: &mut Tx<'_>,
+    tenant: &str,
+    id: &str,
+) -> Result<(Plan, Option<(CallState, Uuid)>)> {
+    let idle: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared(hashtextextended($1,235))")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?;
+    let (Json(p), status, reference): (Json<Plan>, Option<String>, Option<Uuid>) = sqlx::query_as(
+        "SELECT p.body,c.status,c.request_id FROM fp_plans p
+        LEFT JOIN fp_calls c ON (c.tenant,c.draft)=(p.tenant,p.id)
+        WHERE p.tenant=$1 AND p.id=$2",
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Error::Denied)?;
+    let call = status
+        .zip(reference)
+        .map(|(s, r)| (CallState::classify(&s, !idle, p.used.is_some()), r));
+    Ok((p, call))
+}
+
 fn setting(k: &str) -> Result<String> {
     env::var(k)
         .ok()
@@ -179,6 +259,29 @@ impl Service<'_> {
         }
         let (a, s) = self.analyze(tx, who, &mut p).await?;
         self.verify(tx, tenant, &p, &s).await?;
+        // A recorded outcome remains non-retryable after ticket expiry. Only
+        // the original fully bound request may receive its audit reference.
+        if p.used.is_none()
+            && p.digest == ticket.digest
+            && p.ready(&a)
+            && ticket.approval_id.as_ref() == Some(&p.ticket)
+        {
+            // Check a spent ticket before checking the remaining budget. In
+            // particular an unknown last call must not turn into a budget denial.
+            let recorded: Option<(String, Uuid)> = sqlx::query_as(
+                "SELECT status,request_id FROM fp_calls WHERE tenant=$1 AND draft=$2",
+            )
+            .bind(tenant)
+            .bind(&p.id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            if let Some((status, reference)) = recorded {
+                return Err(Error::CallRecorded(
+                    CallState::classify(&status, false, false),
+                    reference,
+                ));
+            }
+        }
         p.check(&ticket.digest, &a)?;
         if !p.ready(&a) || ticket.approval_id.as_ref() != Some(&p.ticket) {
             return Err(Error::Denied);
@@ -206,6 +309,10 @@ impl Service<'_> {
         if Some(&q) != p.draft.as_ref() {
             return Err(Error::Conflict);
         }
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,235))")
+            .bind(&p.id)
+            .execute(&mut **tx)
+            .await?;
         // Commit the full charge before network I/O, independently of plan rollback.
         let mut ledger = jobs::begin(pool, tenant).await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,229))")
@@ -244,7 +351,9 @@ impl Service<'_> {
             .execute(&mut *ledger)
             .await?;
         ledger.commit().await?;
-        let (op, _) = result.map_err(|_| Error::Inference)?;
+        let (op, _) = result.map_err(|status| {
+            Error::CallFailed(CallState::classify(status, false, false), self.request)
+        })?;
         self.auth.resume_job(tx, tenant, p.credential).await?;
         self.analyze(tx, who, &mut p).await?;
         self.verify(tx, tenant, &p, &s).await?;
@@ -263,6 +372,29 @@ impl Service<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_never_reissues_a_ticket() {
+        for (status, active, used, expected) in [
+            ("reserved", true, false, CallState::InProgress),
+            ("reserved", false, false, CallState::Unknown),
+            ("timeout", false, false, CallState::Unknown),
+            ("network", false, false, CallState::Unknown),
+            ("limited", false, false, CallState::Failed),
+            ("validated", true, false, CallState::InProgress),
+            ("validated", false, false, CallState::NotCommitted),
+            ("validated", false, true, CallState::Succeeded),
+        ] {
+            let state = CallState::classify(status, active, used);
+            assert_eq!(state, expected);
+            let mut view = json!({"approval_status":"approved","approval_id":"opaque","approval_expires_at":"later","digest":"original"});
+            state.annotate(&mut view, Uuid::nil()).unwrap();
+            assert_eq!(view["approval_status"], "consumed");
+            assert!(view.get("approval_id").is_none() && view.get("approval_expires_at").is_none());
+            assert_eq!(view["digest"], "original");
+            assert_eq!(view["inference_call"]["retryable"], false);
+            assert_eq!(view["inference_call"]["reference"], Uuid::nil().to_string());
+        }
+    }
     #[test]
     fn candidate_is_data_only() {
         let response = |op: Value, finish: &str| {

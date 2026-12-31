@@ -82,7 +82,7 @@ sequenceDiagram
 1. 清空路由缓存，只给入口、工作空间 ws_1 的凭据、合同.pdf 和问题。检查上传上限，以 multipart 的 name 和 file（实际二进制替换占位）调用 uploadDocument。每个变更请求独立生成 Idempotency-Key。202 返回 j1，以其 id 调 getJob，queued/running 继续轮询，succeeded 取 resource_id=doc_42。getResource 确认 published、版本 3。
 2. search 提交 query=合同何时到期？及 resource_ids=["doc_42"]。空命中停止，版本变化重新检索。用可见命中的 resource_id 和 intent=逐合同列出到期日及证据 调 createPlan。getPlan 复核 pl_1、digest_1、成本、效果与期限，按第 5 节决定能否运行。
 3. runPlan 提交 plan_id=pl_1、digest=digest_1，跟踪 j2 至成功，取 result.dataset_id=ds_7。listRows 按第 2 节读完各页，对每行 evidence_id 调 getEvidence。断言到期日 2027-03-31 对应 doc_42 第 4 页、版本 3、ev_19。缺证据或版本不符标待核验，禁止声称完整。
-4. 注入超时，轮询按原任务 ID 恢复。429、503、网络中断及可重试 500 优先等待 Retry-After 秒，否则从 1 秒指数退避加抖动，最多重试五次，耗尽后暂停。24 小时内相同变更重放应返回原操作且只执行一次，改正文同键应得 409。410 丢弃旧页。401 仅允许宿主更新同身份凭据并重新发现，身份或工作空间改变则清空上下文。执行或翻页中撤权应停止且不得释放旧结果。
+4. 注入超时，轮询按原任务 ID 恢复。推理外发断线时先查原草稿，遇到 `retryable=false` 禁止自动重试。其他 429、503、网络中断及可重试 500 优先等待 Retry-After 秒，否则从 1 秒指数退避加抖动，最多重试五次，耗尽后暂停。24 小时内相同变更重放应返回原操作且只执行一次，改正文同键应得 409。410 丢弃旧页。401 仅允许宿主更新同身份凭据并重新发现，身份或工作空间改变则清空上下文。执行或翻页中撤权应停止且不得释放旧结果。
 5. 把费用标记改为需批准时，批准前 runPlan 调用次数应为零。模拟拒绝、过期、跨租户引用与缺失能力，断言无越权执行、无隐藏资源信息。注入跨域链接应无外发请求。
 
 ## 4. 资源、接入和证据
@@ -148,7 +148,7 @@ connection_id 由管理员预先配置，禁止携带数据库密码或任意连
 }
 ```
 
-unresolved 非空时补充意图并新建计划；对低成本只读探索（`effects == ["read"]` 且 `estimated_cost.requires_approval == false`），客户端可直接执行并把 `assumptions` 返回给调用者，避免确认疲劳。digest 绑定计划、输入版本、参数、目标、权限范围、费用预算以及调度规则。只读分析产出临时结果集。`write`、`export`、`schedule` 以及超出阈值的 `high_cost_model` 需要独立人工审批。外部 Agent 暂停并交由独立人工身份通过 getPlan 核对后调用 approvePlan。执行者仅在人工处理后重读 getPlan，核对原摘要、有效期和当前授权，使用仅向绑定执行者返回的 approval_id 和 approval_expires_at，在两期限内提交相应运行或调度。需审批的计划必返 approval_status，denied 停止，pending 暂停，expired 重规划，只有 approved 且批准有效才恢复，成本信息缺失不得自动运行。审批一次性使用，幂等重试不重复消耗。过期、目标变化或授权收窄时必须重新规划。
+unresolved 非空时补充意图并新建计划；对低成本只读探索（`effects == ["read"]` 且 `estimated_cost.requires_approval == false`），客户端可直接执行并把 `assumptions` 返回给调用者，避免确认疲劳。digest 绑定计划、输入版本、参数、目标、权限范围、费用预算以及调度规则。只读分析产出临时结果集。`write`、`export`、`schedule` 以及超出阈值的 `high_cost_model` 需要独立人工审批。外部 Agent 暂停并交由独立人工身份通过 getPlan 核对后调用 approvePlan。执行者仅在人工处理后重读 getPlan，核对原摘要、有效期和当前授权，使用仅向绑定执行者返回的 approval_id 和 approval_expires_at，在两期限内提交相应运行或调度。需审批的计划必返 approval_status，denied 停止，pending 暂停，consumed 查原草稿的 inference_call，expired 先核对有无外发记录再决定是否重规划，只有 approved 且批准有效才恢复，成本信息缺失不得自动运行。审批一次性使用，幂等重试不重复消耗。过期、目标变化或授权收窄时停止使用旧计划。涉及推理的先核账。
 
 `POST /runs` 可通过 `replay_mode` 区分 `deterministic`（默认，复用对象存储中留存的模型响应快照，仅重跑 Rust 校验与 SQL 计算）和 `re_infer`（重新调用模型生成新版本）。写回业务表在提交时执行行级旧值比对（CAS）防并发覆盖，并将变更前镜像持久化至 `writeback_audit_snapshots` 以支持业务级补偿回滚。
 
@@ -240,7 +240,8 @@ read、write、manage 独立授予。省略 columns 或 where 分别表示申请
 | 409 | PLAN_STALE / IDEMPOTENCY_CONFLICT / CAS_CONFLICT / REVISION_CONFLICT | 重新审阅计划、刷新最新行/看板版本或核对幂等键 |
 | 410 | CURSOR_EXPIRED | 重启分页 |
 | 413 | FILE_TOO_LARGE | 检查上传上限 |
-| 429 / 503 | RATE_LIMITED / UNAVAILABLE | 遵循 Retry-After，设置重试上限 |
+| 429 / 503 | RATE_LIMITED / UNAVAILABLE | 仅在允许重试时遵循 Retry-After，设置重试上限 |
+| 409 / 503 | INFERENCE_OUTCOME_UNKNOWN / INFERENCE_FAILED / INFERENCE_NOT_COMMITTED | 禁止自动重试，按下文核账 |
 | 500 | INTERNAL | 保留请求 ID，按 retryable 判断 |
 
 接入验收应覆盖两个身份读取同一看板、重复提交写入、执行中撤权、过期计划、跨租户 ID、截断结果及缺失证据。调用方不得通过重试、缓存或传递历史结果扩大权限。
@@ -251,9 +252,29 @@ read、write、manage 独立授予。省略 columns 或 where 分别表示申请
 从入口发现 createPlan。一个合同来源可请求“帮我列出合同到期日期从晚到早”，合同和客户两个来源可请求“请按地区和币种汇总下季度合同金额”。现有确定性指令不外发。其他意图仅允许受控中文分析词汇，最多 240 UTF-8 字节，出现姓名、编号等词表外内容即拒绝。模型只收到固定分类说明和通过检查的意图，不接收来源标识、数据行或证据。调用方仍需核对业务语义。
 
 1. 首次 createPlan 返回 steps[0].op 为 classify_read 时，先停下。该预览只用于审批外发，不能 runPlan。人工审核意图、来源版本、目的、模型、费用上限及目标站点。审批人须在 fp_people 登记，独立于执行链，具备来源和依赖读取权限及 plans.cost 管理权限，与写入和调度审批分离。
-2. 人工 getPlan 后用 plan_id 与 digest 调 approvePlan。预览 30 分钟过期，批准最多 10 分钟。执行者 getPlan 取得 approval_id，用新幂等键再次 createPlan，保留原始参数并增加 inference 对象，包含 plan_id、digest、approval_id。相同审批重放返回已有计划或拒绝，失败后需重新规划审批。
+2. 人工 getPlan 后用 plan_id 与 digest 调 approvePlan。预览 30 分钟过期，批准最多 10 分钟。执行者 getPlan 取得 approval_id，用新幂等键再次 createPlan，保留原始参数并增加 inference 对象，包含 plan_id、digest、approval_id。相同审批重放返回已有计划或拒绝。出现异常先按下方步骤核对原调用。
 3. 模型候选只允许单字段 op，单来源 earliest_first 或 latest_first，双来源 regional_total。服务端重新检查授权并生成独立只读计划。核对新摘要、算子、假设和费用后按原协议 runPlan、getJob、listRows、getEvidence。外发审批不能用于运行。
 
-配置见 [env.example](../crates/fulling-api/env.example)。普通构建仅允许指定 HTTPS 站点，追加 /chat/completions，禁重定向、代理和自动重试。运行时注入约定为 fulling-secrets 的 OPENAI_API_KEY，密钥名 fulling-v1，存在性未核实。仅 FULLING_EGRESS_TENANT 指定租户可外发。须先核实模型最坏计费量不超过每次 2048 token（输出上限 64）及最高含税单价，再设置每 token 上界 FULLING_MAX_UNITS_PER_TOKEN 和该租户累计总额度 FULLING_TENANT_UNITS，均为正整数微美元。缺配置或上游故障返回 503 INFERENCE_UNAVAILABLE，额度不足返回 403 BUDGET_EXCEEDED。每次先永久预留 2048 倍单价，不自动退款或重置。响应上限 16 KiB，总超时 5 秒。fp_calls 记录审批草稿、请求号、预留、状态与可验证用量。reserved 表示结果未知，禁止自动重发。
+配置见 [env.example](../crates/fulling-api/env.example)。普通构建仅允许指定 HTTPS 站点，追加 /chat/completions，禁重定向、代理和自动重试。运行时注入约定为 fulling-secrets 的 OPENAI_API_KEY，密钥名 fulling-v1，存在性未核实。仅 FULLING_EGRESS_TENANT 指定租户可外发。须先核实模型最坏计费量不超过每次 2048 token（输出上限 64）及最高含税单价，再设置每 token 上界 FULLING_MAX_UNITS_PER_TOKEN 和该租户累计总额度 FULLING_TENANT_UNITS，均为正整数微美元。缺配置返回 503 INFERENCE_UNAVAILABLE，额度不足返回 403 BUDGET_EXCEEDED。每次先永久预留 2048 倍单价，不自动退款或重置。响应上限 16 KiB，总超时 5 秒。fp_calls 记录审批草稿、请求号、预留、状态与可验证用量。reserved 仅证明已预留，不能据此断言已发送或已扣费。
 
 仓库根目录运行 `sh crates/fulling-api/tests/p1.sh --gateway`。需 Rust 1.96.0、PostgreSQL 工具、OpenSSL 和 curl。脚本创建独立 Unix socket 集群及受限角色、临时 CA、HTTPS 18529 和仅 offline 构建支持的回环模拟 19229。writer 提交，cost 审批外发，manager 审批写入和调度。退出自动停止并清理。模拟采用 qwen-flash，每 token 1 测试单位，总额 10240 测试单位，未采用目录报价。去掉 --gateway 运行未配置回归。真实网关连通、真实费率与真实业务验收均未验证。
+
+### 预览交付与调用恢复
+
+createPlan 在提交后重新认证，首次请求和幂等返回都按 getPlan 校验当前来源权限和原摘要，只交付复核后的预览。401、403 或 409 不返回旧内容。拒绝交付不回滚已经提交的计划。外发审批不授予读权。租户紧急撤权改变授权纪元，即使执行者凭据仍有效，旧摘要也可能返回 PLAN_STALE。
+
+提交推理后断线或出错，先用原身份 getPlan 读取原草稿。已预留的审批显示 `approval_status=consumed`，保留审批历史，不再下发 approval_id。只读查询不会触发计费。根据 `inference_call.state` 处理。
+
+| 状态 | 含义与处理 |
+| --- | --- |
+| in_progress | 调用事务尚在处理。稍后只查 getPlan，不重提。 |
+| unknown | 预留后结果未确认，包括中断、超时或连接异常。停止，核账。 |
+| failed | 已收到失败或无效响应。停止，核账。 |
+| not_committed | 响应已验证，但没有已提交的新计划。停止，核账。 |
+| succeeded | 计划已提交。仅在授权、摘要和期限有效时用原键原体取回。 |
+
+例如重启后原草稿显示 `{"approval_status":"consumed","inference_call":{"state":"unknown","reference":"00000000-0000-4000-8000-000000000001","retryable":false,"message":"Outcome unknown. Do not retry. Reconcile the call reference before any new application. A new draft may incur another charge."}}`。此为响应片段。授权人员在对应租户以 reference 对照 fp_calls.request_id 和供应方账单。不要将本次查询的 request_id 当作原调用引用。
+
+同草稿已记录且没有新计划时，原票据同键或异键重提均不会重发或重复预留。授权和绑定仍有效时返回 409，unknown 对应 INFERENCE_OUTCOME_UNKNOWN，failed 对应 INFERENCE_FAILED，not_committed 对应 INFERENCE_NOT_COMMITTED。已记录的上游异常首次响应为 503，错误体 details 与 inference_call 同形，以上错误 retryable=false，无 Retry-After。不得自动换键或另建草稿。新申请可能再次计费。
+
+无需迁移。沿用现有预留及唯一键，通过数据库事务级锁识别处理中的调用。没有活动标记的存量 reserved 按 unknown 保守处理。更新时先停止旧版接单并排空在途调用。不会自动释放或重置预留。

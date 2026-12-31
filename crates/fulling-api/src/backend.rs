@@ -67,6 +67,38 @@ pub struct Backend {
     auth: Auth,
     tenants: Vec<String>,
 }
+// Keep the preview out of the HTTP body until the outer authentication
+// middleware has checked the caller again. This includes idempotent replies.
+#[derive(Clone)]
+pub(super) struct PlanDelivery {
+    backend: Backend,
+    id: String,
+    digest: String,
+}
+
+impl PlanDelivery {
+    pub(super) async fn release(self, current: &Access, request: Uuid) -> Result<Response> {
+        let who = current.identity.as_ref().ok_or(Failure::Invalid)?;
+        let mut tx = jobs::begin(&self.backend.pool, who.tenant()).await?;
+        let service = plans::Service {
+            auth: &self.backend.auth,
+            request,
+        };
+        let result = service.get_plan(&mut tx, who, &self.id).await;
+        let response = authorized_preview(&self.digest, result)?;
+        tx.commit().await?;
+        Ok(response)
+    }
+}
+
+fn authorized_preview(digest: &str, result: plans::Result<Value>) -> Result<Response> {
+    let view = result?;
+    if view["digest"].as_str() != Some(digest) {
+        return Err(Failure::Stale);
+    }
+    Ok((StatusCode::CREATED, Json(view)).into_response())
+}
+
 impl Authorizer for Backend {
     async fn verify(&self, token: &str, id: Uuid) -> Result<Access> {
         let who = self
@@ -965,6 +997,15 @@ impl Backend {
                 if op == "removeWorkflow" {
                     return Ok(StatusCode::NO_CONTENT.into_response());
                 }
+                if op == "createPlan" {
+                    let mut response = StatusCode::CREATED.into_response();
+                    response.extensions_mut().insert(PlanDelivery {
+                        backend: self.clone(),
+                        id: v["id"].as_str().ok_or(Failure::Unavailable)?.into(),
+                        digest: v["digest"].as_str().ok_or(Failure::Unavailable)?.into(),
+                    });
+                    return Ok(response);
+                }
                 Ok((status, Json(v)).into_response())
             }
             Err(e) => {
@@ -1010,6 +1051,8 @@ impl From<plans::Error> for Failure {
             plans::Error::Revision => Self::Revision,
             plans::Error::Invalid => Self::Argument,
             plans::Error::Inference => Self::Inference,
+            plans::Error::CallRecorded(s, r) => Self::Recorded(s, r),
+            plans::Error::CallFailed(s, r) => Self::Attempt(s, r),
             plans::Error::Budget => Self::Budget,
             plans::Error::Unresolved => Self::Unresolved,
             plans::Error::IdempotencyConflict => Self::Conflict,
@@ -1143,5 +1186,30 @@ impl Backend {
         }
         tx.commit().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    #[test]
+    fn only_current_authorized_preview_is_serialized() {
+        let view = || Ok(serde_json::json!({"digest":"bound","steps":[]}));
+        assert_eq!(
+            authorized_preview("bound", view()).ok().unwrap().status(),
+            201
+        );
+        assert!(matches!(
+            authorized_preview("changed", view()),
+            Err(Failure::Stale)
+        ));
+        assert!(matches!(
+            authorized_preview("bound", Err(plans::Error::Denied)),
+            Err(Failure::Forbidden)
+        ));
+        assert!(matches!(
+            authorized_preview("bound", Err(plans::Error::Storage)),
+            Err(Failure::Unavailable)
+        ));
     }
 }
