@@ -45,15 +45,22 @@ five-row incomplete dataset ds with one evidence reference ev to source doc,
 plus a queued job for cancellation in each tenant. The producer is a local
 example because POST /runs is future work.
 
-The file `$d/fixtures` is created mode 0600. It contains 30-minute tokens
-named tenant_a_reader, tenant_a_writer, tenant_a_manager and the equivalent
-tenant_b names. Job IDs use suffixes published and pending. Do not print
-or commit the file. The reader has full read on ds, doc and ev. The writer
+The file `$d/fixtures` is created with mode 0600. Its tokens expire after
+30 minutes. Do not print or commit the file.
+
+| Tenant | Reader token | Writer token | Manager token | Completed job ID | Queued job ID |
+| --- | --- | --- | --- | --- | --- |
+| tenant_a | `tenant_a_reader` | `tenant_a_writer` | `tenant_a_manager` | `tenant_a_published` | `tenant_a_pending` |
+| tenant_b | `tenant_b_reader` | `tenant_b_writer` | `tenant_b_manager` | `tenant_b_published` | `tenant_b_pending` |
+
+Keep shell tracing and automatic export disabled when loading the file. The reader has full read on ds, doc and ev. The writer
 has write only on ds. The manager has manage and a separate delegable read
 on ds. Management alone confers no data access. For a manual discovery check
 use a shell builtin and stdin, keeping the token out of command arguments.
 
 ```sh
+set +x
+set +a
 . "$d/fixtures"
 printf 'Authorization: Bearer %s\n' "$tenant_a_reader" |
   curl --cacert "$SSL_CERT_FILE" -fsS -H @- "${FULLING_PUBLIC_BASE_URL}capabilities"
