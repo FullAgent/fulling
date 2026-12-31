@@ -1,12 +1,18 @@
 # Fulling
 
-**An AI-native data agent for documents and relational data.**
+**An API-first, AI-native data service for documents and relational data.**
+
+[API Reference (中文)](docs/api-reference.md) · [OpenAPI contract](docs/openapi.json)
+
+Bring your own agent client. Use the HTTP API to retrieve evidence for your
+own model or delegate an analysis to Fulling. The server owns access checks,
+query execution, job state and data provenance. No Fulling UI is required.
 
 Ask a question across contracts, spreadsheets and database tables. Trace each
 answer back to its sources, refine the calculation in plain language, then
 save it as a dashboard or a scheduled data workflow.
 
-> **Design stage.** The workflows below describe the target product.
+> **Design stage.** The API is a draft. The HTTP server is not implemented yet.
 > [Product specification (中文)](docs/data-agent.md) · [Architecture](docs/architecture.md) · [Dashboard design](docs/design.md)
 
 [Example](#from-contracts-to-a-dashboard) · [Architecture](#architecture) · [Indexing](#understanding-data-at-ingestion) · [Retrieval](#finding-evidence-and-computing-results) · [Permissions](#permissions-and-sharing)
