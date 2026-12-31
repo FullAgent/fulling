@@ -1213,3 +1213,210 @@ mod delivery_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod preview_contract {
+    use super::*;
+    use crate::finalize;
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use serde_json::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    fn preview() -> Value {
+        json!({"id":"private-plan","digest":"private-digest","amount":"812.34",
+            "steps":[{"source":"private-source"}],"matched":17,"evidence_id":"private-evidence",
+            "approval_id":"private-ticket","inference_call":{"reference":"private-reference"}})
+    }
+
+    async fn denied(response: Response, status: u16, code: &str, message: &str) {
+        assert_eq!(response.status(), status);
+        let headers = response.headers();
+        let id = headers["x-request-id"].to_str().unwrap().to_owned();
+        Uuid::parse_str(&id).unwrap();
+        assert_eq!(headers["cache-control"], "private, no-store");
+        for (name, value) in headers {
+            assert!(!name.as_str().contains("private"));
+            let value = value.to_str().unwrap();
+            assert!(!value.contains("private-") && !value.contains("812.34"));
+        }
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            json!({"request_id":id,"code":code,"message":message,"retryable":status==503})
+        );
+    }
+
+    // Use the actual Router entirely in memory via ServiceExt's supertrait.
+    async fn dispatch<S: axum::ServiceExt<Request<Body>>>(
+        mut service: S,
+        req: Request<Body>,
+    ) -> S::Response {
+        service.call(req).await.ok().unwrap()
+    }
+
+    struct Verification(Arc<AtomicUsize>, Option<Failure>);
+    impl Authorizer for Verification {
+        async fn verify(&self, _: &str, _: Uuid) -> Result<Access> {
+            if self.0.fetch_add(1, Ordering::SeqCst) % 2 == 1
+                && let Some(failure) = self.1
+            {
+                return Err(failure);
+            }
+            Ok(Access {
+                tenant: "tenant".into(),
+                subject: "executor".into(),
+                identity: None,
+                revision: [0; 32],
+                operations: ["createPlan".to_string()].into_iter().collect(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn middleware_requires_identity_on_each_delivery_even_with_identical_key() {
+        // Supply the handler's output boundary, not a simulated idempotency store.
+        // The closed pool cannot connect. Identity must fail before pool acquisition.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new_without_pgpass());
+        pool.close().await;
+        let backend = Backend::new(pool, "issuer", "audience").unwrap();
+        let marker = PlanDelivery {
+            backend,
+            id: "private-plan".into(),
+            digest: "private-digest".into(),
+        };
+        for (failure, status, code, message) in [
+            (None, 401, "UNAUTHENTICATED", "Supply a valid Bearer token."),
+            (
+                Some(Failure::Invalid),
+                401,
+                "UNAUTHENTICATED",
+                "Supply a valid Bearer token.",
+            ),
+            (
+                Some(Failure::Forbidden),
+                403,
+                "FORBIDDEN",
+                "Check current access and rediscover.",
+            ),
+            (
+                Some(Failure::Unavailable),
+                503,
+                "UNAVAILABLE",
+                "Retry after a delay.",
+            ),
+        ] {
+            let marker = marker.clone();
+            let checks = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let called = calls.clone();
+            let route = post(move || {
+                let marker = marker.clone();
+                called.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let mut response = (StatusCode::CREATED, Json(preview())).into_response();
+                    response.extensions_mut().insert(marker);
+                    response
+                }
+            });
+            let app = router(
+                "https://fixture.invalid/api/v1/",
+                Verification(checks.clone(), failure),
+                vec![("createPlan", route)],
+            )
+            .unwrap();
+            for n in 1..=2 {
+                let req = Request::post("/api/v1/plans")
+                    .header("authorization", "Bearer fixture")
+                    .header("idempotency-key", "same")
+                    .body(Body::empty())
+                    .unwrap();
+                let response = dispatch(app.clone(), req).await;
+                assert_eq!(checks.load(Ordering::SeqCst), 2 * n);
+                assert_eq!(calls.load(Ordering::SeqCst), n);
+                denied(response, status, code, message).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_results_control_the_complete_response() {
+        let response = authorized_preview("private-digest", Ok(preview()))
+            .ok()
+            .unwrap();
+        assert_eq!(response.status(), 201);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), preview());
+        for (result, status, code, message) in [
+            (
+                Err(plans::Error::Denied),
+                403,
+                "FORBIDDEN",
+                "Check current access and rediscover.",
+            ),
+            (
+                Err(plans::Error::Storage),
+                503,
+                "UNAVAILABLE",
+                "Retry after a delay.",
+            ),
+            (
+                Ok(preview()),
+                409,
+                "PLAN_STALE",
+                "Check the original job first. For new work, preview current sources and renew required approvals.",
+            ),
+        ] {
+            let failure = authorized_preview("other-digest", result).err().unwrap();
+            denied(
+                finalize(Uuid::new_v4(), failure.into_response()),
+                status,
+                code,
+                message,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_and_recorded_failures_keep_the_same_reconciliation_reference() {
+        use plans::CallState::*;
+        let reference = Uuid::from_u128(42);
+        for (state, name, code) in [
+            (Unknown, "unknown", "INFERENCE_OUTCOME_UNKNOWN"),
+            (Failed, "failed", "INFERENCE_FAILED"),
+            (NotCommitted, "not_committed", "INFERENCE_NOT_COMMITTED"),
+        ] {
+            // NotCommitted is normally discovered on replay. Both adapter forms
+            // are checked here without asserting that every combination is emitted.
+            for (error, status) in [
+                (plans::Error::CallFailed(state, reference), 503),
+                (plans::Error::CallRecorded(state, reference), 409),
+            ] {
+                let request = Uuid::new_v4();
+                let r = finalize(request, Failure::from(error).into_response());
+                assert_eq!(r.status(), status);
+                assert!(!r.headers().contains_key("retry-after"));
+                let bytes = to_bytes(r.into_body(), 4096).await.unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["request_id"], request.to_string());
+                assert_eq!(body["code"], code);
+                assert_eq!(body["retryable"], false);
+                assert_eq!(body["details"]["state"], name);
+                assert_eq!(body["details"]["reference"], reference.to_string());
+                assert_eq!(body["details"]["retryable"], false);
+                assert_eq!(body["details"]["message"], body["message"]);
+                for phrase in ["Do not retry", "Reconcile", "another charge"] {
+                    assert!(body["message"].as_str().unwrap().contains(phrase));
+                }
+            }
+        }
+    }
+}

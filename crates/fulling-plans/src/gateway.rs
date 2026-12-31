@@ -437,3 +437,60 @@ mod tests {
         assert_eq!(parse_response(b"{", true), Err("malformed"));
     }
 }
+
+#[cfg(test)]
+mod recovery_contract {
+    use super::*;
+
+    #[test]
+    fn state_changes_do_not_change_preview_or_restore_consumed_authority() {
+        let reference = Uuid::from_u128(42);
+        let original = json!({"id":"draft","digest":"digest","steps":[{"op":"classify_read"}],
+            "estimated_cost":{"requires_approval":true},"approval_status":"approved",
+            "approval_id":"ticket-marker","approval_expires_at":"expiry-marker"});
+        for (record, active, used, state) in [
+            ("reserved", true, false, "in_progress"),
+            ("reserved", false, false, "unknown"),
+            ("unrecognized", false, false, "unknown"),
+            ("timeout", false, false, "unknown"),
+            ("network", false, false, "unknown"),
+            ("limited", false, false, "failed"),
+            ("invalid", false, false, "failed"),
+            ("upstream", false, false, "failed"),
+            ("validated", true, false, "in_progress"),
+            ("validated", false, false, "not_committed"),
+            ("validated", false, true, "succeeded"),
+        ] {
+            let mut view = original.clone();
+            let outcome = CallState::classify(record, active, used);
+            outcome.annotate(&mut view, reference).unwrap();
+            let once = view.clone();
+            outcome.annotate(&mut view, reference).unwrap();
+            assert_eq!(view, once);
+            for field in ["id", "digest", "steps", "estimated_cost"] {
+                assert_eq!(view[field], original[field]);
+            }
+            assert_eq!(view["approval_status"], "consumed");
+            assert!(view.get("approval_id").is_none() && view.get("approval_expires_at").is_none());
+            assert!(!view.to_string().contains("-marker"));
+            let call = &view["inference_call"];
+            assert_eq!(call["state"], state);
+            assert_eq!(call["reference"], reference.to_string());
+            assert_eq!(call["retryable"], false);
+            let message = call["message"].as_str().unwrap();
+            match state {
+                "succeeded" => {
+                    assert!(message.contains("original request") && message.contains("authorized"))
+                }
+                "in_progress" => {
+                    assert!(message.contains("getPlan") && message.contains("Do not resubmit"))
+                }
+                _ => assert!(
+                    message.contains("Reconcile")
+                        && message.contains("another charge")
+                        && message.contains("Do not retry")
+                ),
+            }
+        }
+    }
+}
