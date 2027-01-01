@@ -3,13 +3,13 @@
 ## Reproduce locally
 
 Use Rust 1.96, PostgreSQL 16+ tools and OpenSSL 3 on PATH, a normal Unix user
-and free loopback port 18411. Run from the repository root with tracing off.
+and free loopback port 18528. Run from the repository root with tracing off.
 
 ```sh
 sh crates/fulling-api/tests/p1.sh
 ```
 
-The script creates and removes a private PG cluster (socket only, port 55211),
+The script creates and removes a private PG cluster (socket only, port 55228),
 CA, private object directory, short-lived test credentials and HTTPS listener.
 It applies migrations twice. The runtime is a non-owner without BYPASSRLS or
 superuser. The offline feature requires an explicit local directory, no OSS

@@ -32,6 +32,7 @@ pub enum Failure {
     Missing,
     Method,
     Argument,
+    Revision,
     Conflict,
     Expired,
     TooLarge,
@@ -84,6 +85,7 @@ async fn diagnostics(mut req: Request, next: Next) -> Response {
             Failure::Missing => (404, "NOT_FOUND", "Check the discovered path."),
             Failure::Method => (405, "INVALID_ARGUMENT", "Check the discovered method."),
             Failure::Argument => (400, "INVALID_ARGUMENT", "Check request parameters."),
+            Failure::Revision => (409, "REVISION_CONFLICT", "Read current revision."),
             Failure::Conflict => (
                 409,
                 "IDEMPOTENCY_CONFLICT",
@@ -145,6 +147,15 @@ fn spec_for(mut doc: Value, access: &Access) -> Value {
         });
         !methods.is_empty()
     });
+    if ids.contains("createWorkflow") {
+        doc["paths"]["/plans"]["post"]["description"] = json!(
+            "intent: schedule <minute> <hour> * * <weekday> <IANA timezone>. Use * or a single number (Sunday 0). One document for expiry or document and table for next-quarter renewals. Approve the schedule separately, then createWorkflow. Read steps[-1].dataset_id after first successful minute for listRows and createDashboard."
+        );
+    }
+    if ids.contains("patchDashboard") {
+        doc["components"]["schemas"]["DashboardPatch"]["description"] =
+            json!("ops: {op: rename, name: string} or {op: set_widgets, widgets: Widget[]}");
+    }
     let nav = &mut doc["x-navigation"];
     // Bindings refer to earlier steps. Only a contiguous prefix is safe.
     let steps = nav["steps"].as_array_mut().unwrap();

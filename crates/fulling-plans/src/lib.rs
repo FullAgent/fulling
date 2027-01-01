@@ -9,8 +9,10 @@ use sqlx::{types::Json, PgPool};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+mod views;
 #[derive(Debug, PartialEq)]
 pub enum Error {
+    Revision,
     Invalid,
     Denied,
     Conflict,
@@ -191,6 +193,8 @@ struct Plan {
     credential: Uuid,
     resources: [String; 2],
     intent_hash: String,
+    #[serde(default)]
+    schedule: Option<views::Rule>,
     write: bool,
     known: bool,
     expires: DateTime<Utc>,
@@ -361,7 +365,7 @@ pub struct Service<'a> {
 }
 impl Plan {
     fn ready(&self, a: &Analysis) -> bool {
-        (!self.write || self.approvals.contains_key(&Purpose::Write))
+        (!(self.write || self.schedule.is_some()) || self.approvals.contains_key(&Purpose::Write))
             && (!a.high || self.approvals.contains_key(&Purpose::Cost))
     }
     fn expired(&self) -> bool {
@@ -381,7 +385,7 @@ impl Plan {
     }
     fn render(&self, mut a: Analysis, owner: bool) -> Value {
         a.view["digest"] = json!(self.digest);
-        if self.write || a.high {
+        if self.write || self.schedule.is_some() || a.high {
             let status = if self.expired() || self.used.is_some() {
                 "expired"
             } else if self.ready(&a) {
@@ -601,7 +605,16 @@ impl Service<'_> {
         if s.cost_cents > s.budget_cents {
             return Err(Error::Budget);
         }
-        let a = calculate(&s, p)?;
+        let mut a = calculate(&s, p)?;
+        if let Some(rule) = &p.schedule {
+            if a.high || p.write {
+                return Err(Error::Denied);
+            }
+            let scope = self.flow_scope(tx, who, p).await?;
+            a.view["effects"] = json!(["read", "schedule"]);
+            a.view["estimated_cost"]["requires_approval"] = json!(true);
+            a.view["steps"].as_array_mut().ok_or(Error::Invalid)?.push(json!({"op":"schedule","rule":rule,"executor":who.principal(),"dataset_id":format!("saved_{}",p.id),"scope":scope}));
+        }
         for (id, old, region) in &a.patches {
             let c = s
                 .contracts
@@ -668,13 +681,15 @@ impl Service<'_> {
             .await?
             .ok_or(Error::Denied)?;
         let mut scopes = vec![];
-        let guards: Vec<String> = sqlx::query_scalar(
-            "SELECT guards FROM fp_sources WHERE tenant=$1 AND resources=$2 FOR SHARE",
-        )
-        .bind(who.tenant())
-        .bind(p.resources.as_slice())
-        .fetch_one(&mut **tx)
-        .await?;
+        let guards: Vec<String> = if p.schedule.is_some() && p.used.is_some() {
+            sqlx::query_scalar("SELECT guards FROM fp_flows WHERE tenant=$1 AND plan=$2")
+                .bind(who.tenant())
+                .bind(&p.id)
+                .fetch_one(&mut **tx)
+                .await?
+        } else {
+            views::guards(tx, who.tenant(), p).await?
+        };
         for resource in guards {
             scopes.push(
                 self.auth
@@ -705,6 +720,7 @@ impl Service<'_> {
         }
         let resource = match purpose {
             Purpose::Cost => "plans.cost",
+            Purpose::Write if p.schedule.is_some() => "plans.schedule",
             Purpose::Write => "plans.write",
         };
         scopes.push(
@@ -719,7 +735,7 @@ impl Service<'_> {
                 )
                 .await?,
         );
-        if purpose == Purpose::Write {
+        if purpose == Purpose::Write && p.schedule.is_none() {
             scopes.push(
                 self.auth
                     .check(
@@ -733,12 +749,18 @@ impl Service<'_> {
                     .await?,
             );
         }
+        if p.schedule.is_some() {
+            return hash(&scopes);
+        }
         hash(&(scopes, &s.versions))
     }
     async fn verify(&self, tx: &mut Tx<'_>, tenant: &str, p: &Plan, s: &Snapshot) -> Result<()> {
         for (&purpose, a) in &p.approvals {
             let who = self.auth.resume_job(tx, tenant, a.credential).await?;
             if self.human(tx, &who, p, s, purpose).await? != a.scope {
+                if p.schedule.is_some() {
+                    return Err(Error::Denied);
+                }
                 return Err(Error::Conflict);
             }
         }
@@ -766,6 +788,7 @@ impl Service<'_> {
             credential: who.credential(),
             resources: r.resource_ids.clone(),
             intent_hash: hash(&r.intent)?,
+            schedule: views::Rule::parse(tx, &r.intent).await?,
             write: r.resource_ids[0] != r.resource_ids[1] && r.intent == WRITE,
             known: if r.resource_ids[0] == r.resource_ids[1] {
                 r.intent == EXPIRY
@@ -778,6 +801,9 @@ impl Service<'_> {
             ticket: Uuid::new_v4().to_string(),
             used: None,
         };
+        if p.schedule.is_some() {
+            p.known = true;
+        }
         let (a, _) = self.analyze(tx, who, &mut p).await?;
         check_targets(tx, who.tenant(), &p, &a).await?;
         p.save(tx, who.tenant()).await?;
@@ -788,7 +814,7 @@ impl Service<'_> {
         let owner = self.auth.resume_job(tx, who.tenant(), p.credential).await?;
         let (a, s) = self.analyze(tx, &owner, &mut p).await?;
         if who.credential() != p.credential {
-            if !a.high && !p.write {
+            if !a.high && !p.write && p.schedule.is_none() {
                 return Err(Error::Denied);
             }
             let cost = if a.high {
@@ -798,7 +824,7 @@ impl Service<'_> {
             };
             match cost {
                 Ok(_) => (),
-                Err(Error::Denied) if p.write => {
+                Err(Error::Denied) if p.write || p.schedule.is_some() => {
                     self.human(tx, who, &p, &s, Purpose::Write).await?;
                 }
                 Err(e) => return Err(e),
@@ -823,7 +849,7 @@ impl Service<'_> {
         p.check(&r.digest, &a)?;
         if !(match purpose {
             Purpose::Cost => a.high,
-            Purpose::Write => p.write,
+            Purpose::Write => p.write || p.schedule.is_some(),
         }) {
             return Err(Error::Invalid);
         }
@@ -879,6 +905,9 @@ impl Service<'_> {
             return Err(Error::Invalid);
         }
         let mut p = load(tx, who.tenant(), &r.plan_id).await?;
+        if p.schedule.is_some() {
+            return Err(Error::Denied);
+        }
         let (a, s) = self.analyze(tx, who, &mut p).await?;
         self.verify(tx, who.tenant(), &p, &s).await?;
         // The plan row is locked. Check the actor's existing request before
@@ -1129,6 +1158,7 @@ mod tests {
             credential: Uuid::new_v4(),
             resources: ["left".into(), "right".into()],
             intent_hash: String::new(),
+            schedule: None,
             write: false,
             known: false,
             expires: Utc::now() + Duration::hours(1),
