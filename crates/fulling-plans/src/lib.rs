@@ -9,6 +9,13 @@ use sqlx::{types::Json, PgPool};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+mod gateway;
+pub use gateway::CallState;
+enum Planning<'a> {
+    Local,
+    Discover,
+    Compiled { draft: &'a str, op: String },
+}
 mod views;
 #[derive(Debug, PartialEq)]
 pub enum Error {
@@ -21,6 +28,9 @@ pub enum Error {
     Expired,
     Unresolved,
     Budget,
+    Inference,
+    CallFailed(CallState, Uuid),
+    CallRecorded(CallState, Uuid),
     Storage,
     Lease,
 }
@@ -193,6 +203,10 @@ struct Plan {
     credential: Uuid,
     resources: [String; 2],
     intent_hash: String,
+    #[serde(default)]
+    draft: Option<Value>,
+    #[serde(default)]
+    candidate: Option<String>,
     #[serde(default)]
     schedule: Option<views::Rule>,
     write: bool,
@@ -606,6 +620,28 @@ impl Service<'_> {
             return Err(Error::Budget);
         }
         let mut a = calculate(&s, p)?;
+        if let Some(quote) = &p.draft {
+            a.high = true;
+            a.view["effects"] = json!(["high_cost_model"]);
+            a.view["steps"] = json!([quote]);
+            a.view["estimated_cost"] = json!({"requires_approval":true,"estimated_tokens":2048,"estimated_usd":quote["usd"]});
+        }
+        if let Some(op) = &p.candidate {
+            if op == "latest_first" || op == "earliest_first" {
+                a.rows.sort_by_key(|r| r["expires_on"].to_string());
+                if op == "latest_first" {
+                    a.rows.reverse();
+                }
+                a.view["steps"]
+                    .as_array_mut()
+                    .ok_or(Error::Invalid)?
+                    .push(json!({"op":"sort","field":"expires_on","order":op}));
+            }
+            a.view["assumptions"]
+                .as_array_mut()
+                .ok_or(Error::Invalid)?
+                .push(json!({"key":"validated_candidate","value":op}));
+        }
         if let Some(rule) = &p.schedule {
             if a.high || p.write {
                 return Err(Error::Denied);
@@ -773,13 +809,26 @@ impl Service<'_> {
         k: &str,
         r: &PlanRequest,
     ) -> Result<Value> {
+        self.build(tx, who, k, r, Planning::Local).await
+    }
+    async fn build(
+        &self,
+        tx: &mut Tx<'_>,
+        who: &Identity,
+        k: &str,
+        r: &PlanRequest,
+        mode: Planning<'_>,
+    ) -> Result<Value> {
         if r.resource_ids.iter().any(|id| !valid(id))
             || r.intent.trim().is_empty()
             || r.intent.len() > 2048
         {
             return Err(Error::Invalid);
         }
-        let (id, fresh) = key(tx, who, "/plans", k, r).await?;
+        let (id, fresh) = match &mode {
+            Planning::Compiled { draft: d, .. } => key(tx, who, "/plans", k, &(r, d)).await?,
+            _ => key(tx, who, "/plans", k, r).await?,
+        };
         if !fresh {
             return self.get_plan(tx, who, &id).await;
         }
@@ -787,7 +836,15 @@ impl Service<'_> {
             id,
             credential: who.credential(),
             resources: r.resource_ids.clone(),
-            intent_hash: hash(&r.intent)?,
+            intent_hash: match &mode {
+                Planning::Compiled { draft: d, .. } => hash(&(&r.intent, d))?,
+                _ => hash(&r.intent)?,
+            },
+            draft: None,
+            candidate: match &mode {
+                Planning::Compiled { op, .. } => Some(op.clone()),
+                _ => None,
+            },
             schedule: views::Rule::parse(tx, &r.intent).await?,
             write: r.resource_ids[0] != r.resource_ids[1] && r.intent == WRITE,
             known: if r.resource_ids[0] == r.resource_ids[1] {
@@ -801,7 +858,10 @@ impl Service<'_> {
             ticket: Uuid::new_v4().to_string(),
             used: None,
         };
-        if p.schedule.is_some() {
+        if p.schedule.is_some() || p.candidate.is_some() {
+            p.known = true;
+        } else if !p.known && matches!(mode, Planning::Discover) {
+            p.draft = Some(gateway::quote(who, &r.intent)?);
             p.known = true;
         }
         let (a, _) = self.analyze(tx, who, &mut p).await?;
@@ -810,7 +870,7 @@ impl Service<'_> {
         Ok(p.render(a, true))
     }
     pub async fn get_plan(&self, tx: &mut Tx<'_>, who: &Identity, id: &str) -> Result<Value> {
-        let mut p = load(tx, who.tenant(), id).await?;
+        let (mut p, call) = gateway::read_plan(tx, who.tenant(), id).await?;
         let owner = self.auth.resume_job(tx, who.tenant(), p.credential).await?;
         let (a, s) = self.analyze(tx, &owner, &mut p).await?;
         if who.credential() != p.credential {
@@ -833,7 +893,11 @@ impl Service<'_> {
         if !p.expired() {
             self.verify(tx, who.tenant(), &p, &s).await?
         }
-        Ok(p.render(a, who.credential() == p.credential))
+        let mut view = p.render(a, who.credential() == p.credential);
+        if let Some((state, reference)) = call {
+            state.annotate(&mut view, reference)?;
+        }
+        Ok(view)
     }
     pub async fn approve_plan(
         &self,
@@ -905,7 +969,7 @@ impl Service<'_> {
             return Err(Error::Invalid);
         }
         let mut p = load(tx, who.tenant(), &r.plan_id).await?;
-        if p.schedule.is_some() {
+        if p.schedule.is_some() || p.draft.is_some() {
             return Err(Error::Denied);
         }
         let (a, s) = self.analyze(tx, who, &mut p).await?;
@@ -1158,6 +1222,8 @@ mod tests {
             credential: Uuid::new_v4(),
             resources: ["left".into(), "right".into()],
             intent_hash: String::new(),
+            draft: None,
+            candidate: None,
             schedule: None,
             write: false,
             known: false,

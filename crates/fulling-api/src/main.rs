@@ -16,6 +16,7 @@ async fn main() -> Result<(), &'static str> {
             _ => "Invalid PDF",
         });
     }
+    let mvp = mvp_enabled(env::var("FULLING_API_PROFILE"))?;
     let bind: SocketAddr = setting("FULLING_BIND_ADDR")?
         .parse()
         .map_err(|_| "Invalid FULLING_BIND_ADDR")?;
@@ -43,6 +44,7 @@ async fn main() -> Result<(), &'static str> {
         &setting("FULLING_ISSUER")?,
         &setting("FULLING_AUDIENCE")?,
     )?;
+    let backend = if mvp { backend.mvp() } else { backend };
     let backend = if configured > 0 {
         backend.with_ingestion(
             fulling_ingest::Worker::configured().map_err(|_| "Invalid OSS settings")?,
@@ -83,5 +85,21 @@ async fn main() -> Result<(), &'static str> {
         axum::serve(listener, app)
             .await
             .map_err(|_| "HTTP listener failed")
+    }
+}
+
+fn mvp_enabled(profile: Result<String, env::VarError>) -> Result<bool, &'static str> {
+    match profile {
+        Err(env::VarError::NotPresent) => Ok(false),
+        Ok(name) if name == "mvp" => Ok(true),
+        _ => Err("Invalid FULLING_API_PROFILE"),
+    }
+}
+#[test]
+fn profile_must_be_explicit_and_exact() {
+    assert_eq!(mvp_enabled(Err(env::VarError::NotPresent)), Ok(false));
+    assert_eq!(mvp_enabled(Ok("mvp".into())), Ok(true));
+    for invalid in ["", "MVP", "mvp ", "full"] {
+        assert!(mvp_enabled(Ok(invalid.into())).is_err());
     }
 }

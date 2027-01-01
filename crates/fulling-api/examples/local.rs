@@ -44,7 +44,7 @@ async fn main() {
             .fetch_one(&owner)
             .await
             .unwrap(),
-        7
+        8
     );
     let grants = include_str!("../../fulling-auth/runtime.sql");
     for sql in [
@@ -60,10 +60,26 @@ async fn main() {
     let issuer = env::var("FULLING_ISSUER").unwrap();
     let audience = env::var("FULLING_AUDIENCE").unwrap();
     let admin = Auth::new(owner.clone(), &issuer, &audience).unwrap();
-    let users = support::fixtures(&admin, "ds").await.unwrap();
+    #[allow(unused_mut)]
+    let mut users = support::fixtures(&admin, "ds").await.unwrap();
     #[cfg(feature = "offline")]
     for tenant in ["tenant_a", "tenant_b"] {
+        let approver = admin
+            .issue(
+                tenant,
+                &["cost"],
+                chrono::Utc::now() + chrono::Duration::minutes(30),
+            )
+            .await
+            .unwrap();
         let mut tx = jobs::begin(&owner, tenant).await.unwrap();
+        sqlx::query("INSERT INTO fp_people(tenant,credential) VALUES($1,$2)")
+            .bind(tenant)
+            .bind(approver.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        users.insert((tenant, "cost"), approver);
         sqlx::query("INSERT INTO fi_domains VALUES($1,'default')")
             .bind(tenant)
             .execute(&mut *tx)
@@ -103,6 +119,11 @@ async fn main() {
             ("writer", "default", Action::Read),
             ("writer", "default", Action::Write),
             ("writer", "crm", Action::Read),
+            ("cost", "plans.cost", Action::Manage),
+            ("cost", "crm", Action::Read),
+            ("cost", "default", Action::Read),
+            ("cost", &doc, Action::Read),
+            ("cost", &table, Action::Read),
             ("manager", "crm", Action::Read),
             ("manager", "default", Action::Read),
             ("manager", "datasets", Action::Read),

@@ -1,5 +1,5 @@
 //! Runtime composition. Only trusted producers may construct job input and lineage.
-use super::{Access, Authorizer, Failure, router};
+use super::{Access, Authorizer, Failure, profile_router};
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query, Request},
@@ -66,7 +66,40 @@ pub struct Backend {
     pool: PgPool,
     auth: Auth,
     tenants: Vec<String>,
+    mvp: bool,
 }
+// Keep the preview out of the HTTP body until the outer authentication
+// middleware has checked the caller again. This includes idempotent replies.
+#[derive(Clone)]
+pub(super) struct PlanDelivery {
+    backend: Backend,
+    id: String,
+    digest: String,
+}
+
+impl PlanDelivery {
+    pub(super) async fn release(self, current: &Access, request: Uuid) -> Result<Response> {
+        let who = current.identity.as_ref().ok_or(Failure::Invalid)?;
+        let mut tx = jobs::begin(&self.backend.pool, who.tenant()).await?;
+        let service = plans::Service {
+            auth: &self.backend.auth,
+            request,
+        };
+        let result = service.get_plan(&mut tx, who, &self.id).await;
+        let response = authorized_preview(&self.digest, result)?;
+        tx.commit().await?;
+        Ok(response)
+    }
+}
+
+fn authorized_preview(digest: &str, result: plans::Result<Value>) -> Result<Response> {
+    let view = result?;
+    if view["digest"].as_str() != Some(digest) {
+        return Err(Failure::Stale);
+    }
+    Ok((StatusCode::CREATED, Json(view)).into_response())
+}
+
 impl Authorizer for Backend {
     async fn verify(&self, token: &str, id: Uuid) -> Result<Access> {
         let who = self
@@ -110,6 +143,9 @@ impl Authorizer for Backend {
                 }
             }
         }
+        if self.mvp {
+            operations.clear();
+        }
         if self.tenants.iter().any(|t| t == who.tenant()) {
             let domains: Vec<String> =
                 sqlx::query_scalar("SELECT domain FROM fi_domains WHERE tenant=$1")
@@ -134,6 +170,15 @@ impl Authorizer for Backend {
                         Ok(v) => {
                             revision
                                 .update(serde_json::to_vec(&v).map_err(|_| Failure::Unavailable)?);
+                            if self.mvp {
+                                if action == Action::Read {
+                                    operations.extend(["search", "getEvidence"].map(String::from))
+                                } else {
+                                    operations
+                                        .extend(["uploadDocument", "getJob"].map(String::from))
+                                }
+                                continue;
+                            }
                             if action == Action::Read {
                                 can_read = true;
                                 operations.extend(
@@ -183,59 +228,61 @@ impl Authorizer for Backend {
                 }
             }
 
-            for (resource, action, ops) in [
-                ("dashboards", Action::Read, vec!["getDashboard"]),
-                (
-                    "dashboards",
-                    Action::Write,
-                    vec!["createDashboard", "patchDashboard"],
-                ),
-                ("workflows", Action::Write, vec!["createWorkflow"]),
-                ("workflows", Action::Manage, vec!["removeWorkflow"]),
-            ] {
-                if action == Action::Manage && who.delegated() {
-                    continue;
-                }
-                if (resource == "workflows"
-                    && action == Action::Write
-                    && !operations.contains("createPlan"))
-                    || (action != Action::Manage
-                        && self
-                            .auth
-                            .check(
-                                &mut tx,
-                                &who,
-                                id,
-                                Operation::Query,
-                                &auth::Access::full(
-                                    "datasets",
-                                    if resource == "workflows" {
-                                        Action::Write
-                                    } else {
-                                        Action::Read
-                                    },
-                                ),
-                                None,
-                            )
-                            .await
-                            .is_err())
-                {
-                    continue;
-                }
-                if let Ok(v) = self
-                    .auth
-                    .check(
-                        &mut tx,
-                        &who,
-                        id,
-                        Operation::Query,
-                        &auth::Access::full(resource, action),
-                        None,
-                    )
-                    .await
-                {
-                    revision.update(serde_json::to_vec(&v).map_err(|_| Failure::Unavailable)?);
-                    operations.extend(ops.into_iter().map(String::from));
+            if !self.mvp {
+                for (resource, action, ops) in [
+                    ("dashboards", Action::Read, vec!["getDashboard"]),
+                    (
+                        "dashboards",
+                        Action::Write,
+                        vec!["createDashboard", "patchDashboard"],
+                    ),
+                    ("workflows", Action::Write, vec!["createWorkflow"]),
+                    ("workflows", Action::Manage, vec!["removeWorkflow"]),
+                ] {
+                    if action == Action::Manage && who.delegated() {
+                        continue;
+                    }
+                    if (resource == "workflows"
+                        && action == Action::Write
+                        && !operations.contains("createPlan"))
+                        || (action != Action::Manage
+                            && self
+                                .auth
+                                .check(
+                                    &mut tx,
+                                    &who,
+                                    id,
+                                    Operation::Query,
+                                    &auth::Access::full(
+                                        "datasets",
+                                        if resource == "workflows" {
+                                            Action::Write
+                                        } else {
+                                            Action::Read
+                                        },
+                                    ),
+                                    None,
+                                )
+                                .await
+                                .is_err())
+                    {
+                        continue;
+                    }
+                    if let Ok(v) = self
+                        .auth
+                        .check(
+                            &mut tx,
+                            &who,
+                            id,
+                            Operation::Query,
+                            &auth::Access::full(resource, action),
+                            None,
+                        )
+                        .await
+                    {
+                        revision.update(serde_json::to_vec(&v).map_err(|_| Failure::Unavailable)?);
+                        operations.extend(ops.into_iter().map(String::from));
+                    }
                 }
             }
         }
@@ -330,10 +377,19 @@ impl Backend {
             pool,
             auth,
             tenants: vec![],
+            mvp: false,
         })
+    }
+    pub fn mvp(mut self) -> Self {
+        self.mvp = true;
+        self
     }
     pub fn with_ingestion(mut self, w: fi::Worker) -> Self {
         self.tenants = w.tenants.clone();
+        if self.mvp {
+            w.start_documents(self.pool.clone(), self.auth.clone());
+            return self;
+        }
         let db = self.clone();
         tokio::spawn(async move {
             loop {
@@ -495,7 +551,11 @@ impl Backend {
                 ));
             }
         }
-        router(base, self, routes)
+        if self.mvp && self.tenants.is_empty() {
+            return Err("MVP requires object storage and ingestion tenants");
+        }
+        let mvp = self.mvp;
+        profile_router(base, self, routes, mvp)
     }
     async fn run(&self, c: Call) -> Result<Response> {
         let mut tx = jobs::begin(&self.pool, c.who.tenant()).await?;
@@ -629,6 +689,9 @@ impl Backend {
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(Failure::Missing)?;
+        if self.mvp && (input["worker"] != "ingest" || input["kind"] != "document") {
+            return Err(Failure::Missing);
+        }
         if !rows && input["worker"] == "ingest" {
             let ctx = fi::Context {
                 auth: &self.auth,
@@ -874,9 +937,18 @@ impl Backend {
                 }
             };
             return if op == "search" {
-                Ok(Json(service.search(parse(&body)?).await.map_err(map)?).into_response())
+                let mut hits = service.search(parse(&body)?).await.map_err(map)?;
+                if self.mvp {
+                    hits.items
+                        .retain(|h| matches!(h.locator, fulling_search::Locator::Page { .. }));
+                }
+                Ok(Json(hits).into_response())
             } else {
-                Ok(Json(service.get_evidence(&id).await.map_err(map)?).into_response())
+                let hit = service.get_evidence(&id).await.map_err(map)?;
+                if self.mvp && !matches!(hit.locator, fulling_search::Locator::Page { .. }) {
+                    return Err(Failure::Missing);
+                }
+                Ok(Json(hit).into_response())
             };
         }
         let mut tx = jobs::begin(&self.pool, who.tenant()).await?;
@@ -912,6 +984,7 @@ impl Backend {
                         #[serde(deny_unknown_fields)]
                         struct RequestBody {
                             intent: String,
+                            inference: Option<plans::Run>,
                             resource_ids: Vec<String>,
                         }
                         let req: RequestBody = parse(&body)?;
@@ -925,7 +998,7 @@ impl Backend {
                             resource_ids,
                         };
                         c.prepare(&mut tx, &input.resource_ids).await?;
-                        svc.create_plan(&mut tx, &who, &key, &input)
+                        svc.plan_http(&self.pool, &mut tx, &who, &key, &input, req.inference)
                             .await
                             .map_err(fi::Error::Plan)
                     }
@@ -963,6 +1036,15 @@ impl Backend {
                 tx.commit().await?;
                 if op == "removeWorkflow" {
                     return Ok(StatusCode::NO_CONTENT.into_response());
+                }
+                if op == "createPlan" {
+                    let mut response = StatusCode::CREATED.into_response();
+                    response.extensions_mut().insert(PlanDelivery {
+                        backend: self.clone(),
+                        id: v["id"].as_str().ok_or(Failure::Unavailable)?.into(),
+                        digest: v["digest"].as_str().ok_or(Failure::Unavailable)?.into(),
+                    });
+                    return Ok(response);
                 }
                 Ok((status, Json(v)).into_response())
             }
@@ -1008,6 +1090,9 @@ impl From<plans::Error> for Failure {
         match e {
             plans::Error::Revision => Self::Revision,
             plans::Error::Invalid => Self::Argument,
+            plans::Error::Inference => Self::Inference,
+            plans::Error::CallRecorded(s, r) => Self::Recorded(s, r),
+            plans::Error::CallFailed(s, r) => Self::Attempt(s, r),
             plans::Error::Budget => Self::Budget,
             plans::Error::Unresolved => Self::Unresolved,
             plans::Error::IdempotencyConflict => Self::Conflict,
@@ -1141,5 +1226,267 @@ impl Backend {
         }
         tx.commit().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    #[test]
+    fn only_current_authorized_preview_is_serialized() {
+        let view = || Ok(serde_json::json!({"digest":"bound","steps":[]}));
+        assert_eq!(
+            authorized_preview("bound", view()).ok().unwrap().status(),
+            201
+        );
+        assert!(matches!(
+            authorized_preview("changed", view()),
+            Err(Failure::Stale)
+        ));
+        assert!(matches!(
+            authorized_preview("bound", Err(plans::Error::Denied)),
+            Err(Failure::Forbidden)
+        ));
+        assert!(matches!(
+            authorized_preview("bound", Err(plans::Error::Storage)),
+            Err(Failure::Unavailable)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod preview_contract {
+    use super::*;
+    use crate::finalize;
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use serde_json::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    fn preview() -> Value {
+        json!({"id":"private-plan","digest":"private-digest","amount":"812.34",
+            "steps":[{"source":"private-source"}],"matched":17,"evidence_id":"private-evidence",
+            "approval_id":"private-ticket","inference_call":{"reference":"private-reference"}})
+    }
+
+    async fn denied(response: Response, status: u16, code: &str, message: &str) {
+        assert_eq!(response.status(), status);
+        let headers = response.headers();
+        let id = headers["x-request-id"].to_str().unwrap().to_owned();
+        Uuid::parse_str(&id).unwrap();
+        assert_eq!(headers["cache-control"], "private, no-store");
+        for (name, value) in headers {
+            assert!(!name.as_str().contains("private"));
+            let value = value.to_str().unwrap();
+            assert!(!value.contains("private-") && !value.contains("812.34"));
+        }
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            json!({"request_id":id,"code":code,"message":message,"retryable":status==503})
+        );
+    }
+
+    // Use the actual Router entirely in memory via ServiceExt's supertrait.
+    async fn dispatch<S: axum::ServiceExt<Request<Body>>>(
+        mut service: S,
+        req: Request<Body>,
+    ) -> S::Response {
+        service.call(req).await.ok().unwrap()
+    }
+
+    struct Verification(Arc<AtomicUsize>, Option<Failure>);
+    impl Authorizer for Verification {
+        async fn verify(&self, _: &str, _: Uuid) -> Result<Access> {
+            if self.0.fetch_add(1, Ordering::SeqCst) % 2 == 1
+                && let Some(failure) = self.1
+            {
+                return Err(failure);
+            }
+            Ok(Access {
+                tenant: "tenant".into(),
+                subject: "executor".into(),
+                identity: None,
+                revision: [0; 32],
+                operations: ["createPlan".to_string()].into_iter().collect(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn mvp_does_not_register_disabled_handlers_even_when_granted() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let route = post(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { StatusCode::CREATED }
+        });
+        let app = profile_router(
+            "https://fixture.invalid/api/v1/",
+            Verification(Arc::new(AtomicUsize::new(0)), None),
+            vec![("createPlan", route)],
+            true,
+        )
+        .unwrap();
+        for authenticated in [false, true] {
+            let mut req = Request::post("/api/v1/plans");
+            if authenticated {
+                req = req.header("authorization", "Bearer fixture");
+            }
+            assert_eq!(
+                dispatch(app.clone(), req.body(Body::empty()).unwrap())
+                    .await
+                    .status(),
+                404
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn middleware_requires_identity_on_each_delivery_even_with_identical_key() {
+        // Supply the handler's output boundary, not a simulated idempotency store.
+        // The closed pool cannot connect. Identity must fail before pool acquisition.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new_without_pgpass());
+        pool.close().await;
+        let backend = Backend::new(pool, "issuer", "audience").unwrap();
+        let marker = PlanDelivery {
+            backend,
+            id: "private-plan".into(),
+            digest: "private-digest".into(),
+        };
+        for (failure, status, code, message) in [
+            (None, 401, "UNAUTHENTICATED", "Supply a valid Bearer token."),
+            (
+                Some(Failure::Invalid),
+                401,
+                "UNAUTHENTICATED",
+                "Supply a valid Bearer token.",
+            ),
+            (
+                Some(Failure::Forbidden),
+                403,
+                "FORBIDDEN",
+                "Check current access and rediscover.",
+            ),
+            (
+                Some(Failure::Unavailable),
+                503,
+                "UNAVAILABLE",
+                "Retry after a delay.",
+            ),
+        ] {
+            let marker = marker.clone();
+            let checks = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let called = calls.clone();
+            let route = post(move || {
+                let marker = marker.clone();
+                called.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let mut response = (StatusCode::CREATED, Json(preview())).into_response();
+                    response.extensions_mut().insert(marker);
+                    response
+                }
+            });
+            let app = crate::router(
+                "https://fixture.invalid/api/v1/",
+                Verification(checks.clone(), failure),
+                vec![("createPlan", route)],
+            )
+            .unwrap();
+            for n in 1..=2 {
+                let req = Request::post("/api/v1/plans")
+                    .header("authorization", "Bearer fixture")
+                    .header("idempotency-key", "same")
+                    .body(Body::empty())
+                    .unwrap();
+                let response = dispatch(app.clone(), req).await;
+                assert_eq!(checks.load(Ordering::SeqCst), 2 * n);
+                assert_eq!(calls.load(Ordering::SeqCst), n);
+                denied(response, status, code, message).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_results_control_the_complete_response() {
+        let response = authorized_preview("private-digest", Ok(preview()))
+            .ok()
+            .unwrap();
+        assert_eq!(response.status(), 201);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), preview());
+        for (result, status, code, message) in [
+            (
+                Err(plans::Error::Denied),
+                403,
+                "FORBIDDEN",
+                "Check current access and rediscover.",
+            ),
+            (
+                Err(plans::Error::Storage),
+                503,
+                "UNAVAILABLE",
+                "Retry after a delay.",
+            ),
+            (
+                Ok(preview()),
+                409,
+                "PLAN_STALE",
+                "Check the original job first. For new work, preview current sources and renew required approvals.",
+            ),
+        ] {
+            let failure = authorized_preview("other-digest", result).err().unwrap();
+            denied(
+                finalize(Uuid::new_v4(), failure.into_response()),
+                status,
+                code,
+                message,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_and_recorded_failures_keep_the_same_reconciliation_reference() {
+        use plans::CallState::*;
+        let reference = Uuid::from_u128(42);
+        for (state, name, code) in [
+            (Unknown, "unknown", "INFERENCE_OUTCOME_UNKNOWN"),
+            (Failed, "failed", "INFERENCE_FAILED"),
+            (NotCommitted, "not_committed", "INFERENCE_NOT_COMMITTED"),
+        ] {
+            // NotCommitted is normally discovered on replay. Both adapter forms
+            // are checked here without asserting that every combination is emitted.
+            for (error, status) in [
+                (plans::Error::CallFailed(state, reference), 503),
+                (plans::Error::CallRecorded(state, reference), 409),
+            ] {
+                let request = Uuid::new_v4();
+                let r = finalize(request, Failure::from(error).into_response());
+                assert_eq!(r.status(), status);
+                assert!(!r.headers().contains_key("retry-after"));
+                let bytes = to_bytes(r.into_body(), 4096).await.unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["request_id"], request.to_string());
+                assert_eq!(body["code"], code);
+                assert_eq!(body["retryable"], false);
+                assert_eq!(body["details"]["state"], name);
+                assert_eq!(body["details"]["reference"], reference.to_string());
+                assert_eq!(body["details"]["retryable"], false);
+                assert_eq!(body["details"]["message"], body["message"]);
+                for phrase in ["Do not retry", "Reconcile", "another charge"] {
+                    assert!(body["message"].as_str().unwrap().contains(phrase));
+                }
+            }
+        }
     }
 }

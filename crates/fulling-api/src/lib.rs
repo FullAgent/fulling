@@ -29,6 +29,9 @@ pub enum Failure {
     Invalid,
     Forbidden,
     Unavailable,
+    Inference,
+    Recorded(fulling_plans::CallState, Uuid),
+    Attempt(fulling_plans::CallState, Uuid),
     Missing,
     Method,
     Argument,
@@ -59,7 +62,9 @@ impl IntoResponse for Failure {
 async fn diagnostics(mut req: Request, next: Next) -> Response {
     let id = Uuid::new_v4();
     req.extensions_mut().insert(id);
-    let mut r = next.run(req).await;
+    finalize(id, next.run(req).await)
+}
+fn finalize(id: Uuid, mut r: Response) -> Response {
     if let Some(f) = r.extensions().get::<Failure>() {
         let (status, code, message) = match f {
             Failure::TooLarge => (413, "FILE_TOO_LARGE", "Check the upload limit."),
@@ -81,6 +86,30 @@ async fn diagnostics(mut req: Request, next: Next) -> Response {
             Failure::Budget => (403, "BUDGET_EXCEEDED", "Check the workspace budget."),
             Failure::Invalid => (401, "UNAUTHENTICATED", "Supply a valid Bearer token."),
             Failure::Forbidden => (403, "FORBIDDEN", "Check current access and rediscover."),
+            Failure::Recorded(state, _) | Failure::Attempt(state, _) => {
+                use fulling_plans::CallState::*;
+                let code = match state {
+                    Unknown => "INFERENCE_OUTCOME_UNKNOWN",
+                    Failed => "INFERENCE_FAILED",
+                    NotCommitted => "INFERENCE_NOT_COMMITTED",
+                    InProgress => "INFERENCE_IN_PROGRESS",
+                    Succeeded => "INFERENCE_COMPLETED",
+                };
+                (
+                    if matches!(f, Failure::Attempt(..)) {
+                        503
+                    } else {
+                        409
+                    },
+                    code,
+                    state.message(),
+                )
+            }
+            Failure::Inference => (
+                503,
+                "INFERENCE_UNAVAILABLE",
+                "Check inference configuration and call audit before retrying.",
+            ),
             Failure::Unavailable => (503, "UNAVAILABLE", "Retry after a delay."),
             Failure::Missing => (404, "NOT_FOUND", "Check the discovered path."),
             Failure::Method => (405, "INVALID_ARGUMENT", "Check the discovered method."),
@@ -94,13 +123,17 @@ async fn diagnostics(mut req: Request, next: Next) -> Response {
             Failure::Expired => (410, "CURSOR_EXPIRED", "Discard pages and rediscover."),
         };
         eprintln!("request_id={id} status={status} code={code}");
-        let error = json!({"code":code,"message":message,"request_id":id.to_string(),"retryable":status==503});
+        let retryable = status == 503 && !matches!(f, Failure::Attempt(..));
+        let mut error = json!({"code":code,"message":message,"request_id":id.to_string(),"retryable":retryable});
+        if let Failure::Recorded(state, reference) | Failure::Attempt(state, reference) = f {
+            error["details"] = state.details(*reference);
+        }
         r = (StatusCode::from_u16(status).unwrap(), Json(error)).into_response();
         if status == 401 {
             r.headers_mut()
                 .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
         }
-        if status == 503 {
+        if retryable {
             r.headers_mut()
                 .insert(header::RETRY_AFTER, "1".parse().unwrap());
         }
@@ -226,9 +259,42 @@ pub fn router(
     auth: impl Authorizer,
     handlers: Vec<(&str, MethodRouter)>,
 ) -> Result<Router, &'static str> {
+    profile_router(base, auth, handlers, false)
+}
+
+const MVP_OPS: [&str; 4] = ["uploadDocument", "getJob", "search", "getEvidence"];
+
+fn profile_router(
+    base: &str,
+    auth: impl Authorizer,
+    mut handlers: Vec<(&str, MethodRouter)>,
+    mvp: bool,
+) -> Result<Router, &'static str> {
     let url = public_url(base)?;
     let prefix = url.path().trim_end_matches('/');
     let mut doc: Value = serde_json::from_str(CONTRACT).unwrap();
+    if mvp {
+        handlers.retain(|(id, _)| MVP_OPS.contains(id));
+        doc["components"]["schemas"]["Capabilities"]["properties"]["operations"]["description"] = json!(
+            "Candidate operation IDs only. Individual resources require current authorization."
+        );
+        doc["paths"]["/jobs/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["examples"].as_object_mut().unwrap().remove("analysis");
+        doc["x-navigation"]["steps"] = json!([
+            ["upload","uploadDocument",{}],
+            ["ingest","getJob",{"id":"upload#/id"}],
+            ["hits","search",{"resource_ids[]":"ingest#/resource_id"}],
+            ["evidence","getEvidence",{"id":"hits#/items/0/evidence_id"}]
+        ]);
+        doc["x-navigation"]["recovery"] = json!({"401":"Renew same identity and rediscover","403,404":"Stop and discard inaccessible data","409":"Check original upload key and body before replay","503":"Respect retryable and Retry-After"});
+        doc["x-navigation"]["guards"]["getJob"] = json!(
+            "Wait until succeeded. Stop on failure. Use resource_id only with read access. Pending review means incomplete extraction. Search page text only."
+        );
+        doc["paths"]["/documents"]["post"]["summary"] = json!("Upload a text PDF for page search");
+        doc["components"]["schemas"]["Job"]["properties"]["result"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("dataset_id");
+    }
     doc["servers"] = json!([{"url":base.trim_end_matches('/')}]);
     let entry =
         doc["paths"]["/"]["get"]["responses"]["200"]["content"]["application/json"]["example"]
@@ -290,6 +356,14 @@ pub fn router(
         let public = req.uri().path() == anonymous && req.method() == "GET";
         let enabled = enabled.clone();
         async move {
+            if mvp
+                && req
+                    .extensions()
+                    .get::<axum::extract::MatchedPath>()
+                    .is_none()
+            {
+                return Err(Failure::Missing);
+            }
             let mut headers = req.headers().get_all(header::AUTHORIZATION).iter();
             let Some(value) = headers.next() else {
                 return if public {
@@ -324,10 +398,13 @@ pub fn router(
             access.operations.extend(CORE.map(String::from));
             req.extensions_mut().insert(access);
             let read = req.method().is_safe();
-            let response = next.run(req).await;
+            let mut response = next.run(req).await;
             let current = auth.verify(&token, id).await?;
             if first.identity != current.identity || (read && first != current) {
                 return Err(Failure::Forbidden);
+            }
+            if let Some(plan) = response.extensions_mut().remove::<backend::PlanDelivery>() {
+                return plan.release(&current, id).await;
             }
             Ok(response)
         }
@@ -361,5 +438,50 @@ fn upload_limit(ids: &BTreeSet<String>) -> usize {
         fulling_ingest::LIMIT
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use fulling_plans::CallState;
+    #[tokio::test]
+    async fn recorded_outcomes_never_advise_automatic_retry() {
+        let reference = Uuid::new_v4();
+        for (failure, status, code) in [
+            (
+                Failure::Recorded(CallState::Unknown, reference),
+                409,
+                "INFERENCE_OUTCOME_UNKNOWN",
+            ),
+            (
+                Failure::Attempt(CallState::Unknown, reference),
+                503,
+                "INFERENCE_OUTCOME_UNKNOWN",
+            ),
+            (
+                Failure::Recorded(CallState::NotCommitted, reference),
+                409,
+                "INFERENCE_NOT_COMMITTED",
+            ),
+            (
+                Failure::Attempt(CallState::Failed, reference),
+                503,
+                "INFERENCE_FAILED",
+            ),
+        ] {
+            let r = finalize(Uuid::new_v4(), failure.into_response());
+            assert_eq!(r.status(), status);
+            assert!(!r.headers().contains_key(header::RETRY_AFTER));
+            let data = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+            let v: Value = serde_json::from_slice(&data).unwrap();
+            assert_eq!(v["code"], code);
+            assert_eq!(v["retryable"], false);
+            assert_eq!(v["details"]["reference"], reference.to_string());
+            assert!(v["message"].as_str().unwrap().contains("another charge"));
+        }
+        let r = finalize(Uuid::new_v4(), Failure::Unavailable.into_response());
+        assert_eq!(r.status(), 503);
+        assert!(r.headers().contains_key(header::RETRY_AFTER));
     }
 }

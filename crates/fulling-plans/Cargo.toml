@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+reqwest={version="0.12",default-features=false,features=["json","rustls-tls"]}
 fulling-auth={path="../fulling-auth"}
 fulling-jobs={path="../fulling-jobs"}
 fulling-renewals={path="../renewals"}
@@ -17,3 +18,6 @@ sha2 = "0.10"
 
 [dev-dependencies]
 tokio = {version="1",features=["macros","rt-multi-thread","time"]}
+
+[features]
+offline=[]

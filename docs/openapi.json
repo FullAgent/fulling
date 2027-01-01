@@ -594,6 +594,7 @@
       "post": {
         "operationId": "createPlan",
         "summary": "Preview a typed plan without executing it",
+        "description": "Initial and replayed previews are reauthorized using getPlan before release. On interruption inspect the original draft. Recorded inference errors use Error.details matching InferenceCall. INFERENCE_OUTCOME_UNKNOWN, INFERENCE_FAILED or INFERENCE_NOT_COMMITTED are non-retryable (503 on upstream failure, 409 on replay). Reconcile reference before a new application, which may incur another charge.",
         "parameters": [
           {
             "in": "header",
@@ -1666,7 +1667,19 @@
         "type": "object",
         "properties": {
           "intent": {
-            "type": "string"
+            "type": "string",
+            "description": "Expiry example 帮我列出合同到期日期从晚到早 with one contract source. Regional example 请按地区和币种汇总下季度合同金额 with contracts and customers. Only approved vocabulary is allowed. INFERENCE_UNAVAILABLE (503) when disabled."
+          },
+          "inference": {
+            "description": "If steps[0].op is classify_read, never run that draft. Obtain independent plans.cost approval via approvePlan, read getPlan as executor and repeat createPlan with original intent and sources, a new idempotency key and this ticket. Review the new plan separately before runPlan.",
+            "type": "object",
+            "properties": {
+              "plan_id": { "type": "string" },
+              "digest": { "type": "string" },
+              "approval_id": { "type": "string" }
+            },
+            "additionalProperties": false,
+            "required": ["plan_id", "digest", "approval_id"]
           },
           "resource_ids": {
             "type": "array",
@@ -1702,6 +1715,17 @@
           "estimated_usd",
           "requires_approval"
         ]
+      },
+      "InferenceCall": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["state", "reference", "retryable", "message"],
+        "properties": {
+          "state": {"type": "string", "enum": ["in_progress", "unknown", "failed", "not_committed", "succeeded"]},
+          "reference": {"type": "string", "format": "uuid", "description": "Original call audit reference for authorized reconciliation."},
+          "retryable": {"type": "boolean", "enum": [false]},
+          "message": {"type": "string"}
+        }
       },
       "Plan": {
         "type": "object",
@@ -1755,15 +1779,17 @@
           "approval_expires_at": {
             "type": "string"
           },
+          "inference_call": {"$ref": "#/components/schemas/InferenceCall"},
           "approval_status": {
             "type": "string",
             "enum": [
               "pending",
               "approved",
               "denied",
+              "consumed",
               "expired"
             ],
-            "description": "Required for approval-gated plans. Denied stops execution. Expired requires replanning."
+            "description": "Required for approval-gated plans. Consumed has no usable approval_id. Check inference_call. Reconcile before any new application."
           }
         },
         "additionalProperties": false,
@@ -2286,7 +2312,7 @@
     "guards": {
       "getJob": "Repeat queued/running until succeeded. Stop failed/error or cancelled. Resume by same id. Report incomplete coverage.",
       "getResource": "Require published and matching hit version.",
-      "getPlan": "Stop and replan unresolved, changed or expired plans. Only effects=[read] and estimated_cost.requires_approval=false may run directly. Otherwise pause for independent human approval, repeat getPlan and bind review#/approval_id to approval_id before expiry. Never self-approve or expand scope. Unknown effects stop. Use createWorkflow for schedule. Require approval_status=approved and matching executor, scope, digest and valid approval_expires_at for gated execution. Denied stops, expired requires replanning, pending pauses.",
+      "getPlan": "Consumed: inspect inference_call. While in_progress only read getPlan. If succeeded retrieve the original authorized result. Otherwise stop and reconcile. A new draft may incur another charge. Stop and replan unresolved, changed or expired plans. Only effects=[read] and estimated_cost.requires_approval=false may run directly. Otherwise pause for independent human approval, repeat getPlan and bind review#/approval_id to approval_id before expiry. Never self-approve or expand scope. Unknown effects stop. Use createWorkflow for schedule. Require approval_status=approved and matching executor, scope, digest and valid approval_expires_at for gated execution. Denied stops, expired requires replanning, pending pauses.",
       "listRows": "Repeat with cursor from next_cursor until absent. For each authorized row retrieve evidence if present, otherwise report gap.",
       "getEvidence": "Check source id and version against authorized input. Flag missing or mismatched evidence.",
       "search": "Stop on empty hits. Recheck published source on version mismatch.",
@@ -2296,10 +2322,10 @@
       "400,422": "Correct input, new key",
       "401": "Renew same identity and rediscover",
       "403,404": "Stop and discard inaccessible data",
-      "409": "Inspect code. Never blindly change keys. IDEMPOTENCY_CONFLICT: reconcile and replay only original key and body. CAS_CONFLICT: reload target, preview and approve anew. PLAN_STALE: check existing job before replanning and renewing approvals. REVISION_CONFLICT: refresh current revision.",
+      "409": "For recorded inference outcomes stop and reconcile details.reference. Inspect code. Never blindly change keys. IDEMPOTENCY_CONFLICT: reconcile and replay only original key and body. CAS_CONFLICT: reload target, preview and approve anew. PLAN_STALE: check existing job before replanning and renewing approvals. REVISION_CONFLICT: refresh current revision.",
       "410": "Restart pagination without prior pages",
       "413": "Check max_upload_bytes",
-      "429,503,timeout": "Retry-After seconds or exponential jitter, max five retries. Resume polling by job id. Replay identical mutations with original key within 24h only, then reconcile.",
+      "429,503,timeout": "Never retry when retryable=false. On inference interruption first inspect the original draft with getPlan. Otherwise Retry-After seconds or exponential jitter, max five retries. Resume polling by job id. Replay identical mutations with original key within 24h only, then reconcile.",
       "500": "Retry only if retryable with same limits"
     }
   }
