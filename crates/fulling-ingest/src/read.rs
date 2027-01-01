@@ -42,6 +42,11 @@ pub(super) async fn publish(
     {
         return Err(Error::Conflict);
     }
+    if s.kind == "document" && version == 1 {
+        sqlx::query("INSERT INTO auth_original_version SELECT tenant_id,resource_id,job,$4
+            FROM auth_origin WHERE tenant_id=$1 AND resource_id=$2 AND job=$3 AND generation IS NOT NULL
+            ON CONFLICT DO NOTHING").bind(tenant).bind(&s.resource).bind(job).bind(version).execute(&mut **tx).await?;
+    }
     let mut tasks = vec![];
     for (i, u) in units.iter_mut().enumerate() {
         let quote = hash(

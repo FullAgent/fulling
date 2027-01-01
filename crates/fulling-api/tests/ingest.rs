@@ -94,8 +94,8 @@ async fn ingestion() {
         panic!("job timeout")
     };
     let key = Uuid::new_v4().to_string();
-    let upload = |bytes: &[u8], k: &str| {
-        let mut b=b"--boundary\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nrenewal.pdf\r\n--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.pdf\"\r\nContent-Type: application/pdf\r\n\r\n".to_vec();
+    let named = |name: &str, bytes: &[u8], k: &str| {
+        let mut b=format!("--boundary\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n{name}\r\n--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.pdf\"\r\nContent-Type: application/pdf\r\n\r\n").into_bytes();
         b.extend_from_slice(bytes);
         b.extend_from_slice(b"\r\n--boundary--\r\n");
         call(writer, "uploadDocument", "")
@@ -103,6 +103,7 @@ async fn ingestion() {
             .header("Content-Type", "multipart/form-data; boundary=boundary")
             .body(b)
     };
+    let upload = |bytes: &[u8], k: &str| named("renewal.pdf", bytes, k);
     if mvp {
         let allowed = [
             "getEntry",
@@ -178,6 +179,100 @@ async fn ingestion() {
         );
         assert_eq!(expect(search(reader), 200).await["items"], json!([]));
         expect(call(other, "getEvidence", ev), 404).await;
+        let owner = sqlx::PgPool::connect_with(
+            sqlx::postgres::PgConnectOptions::new()
+                .socket(&socket)
+                .port(55228)
+                .username("owner")
+                .database("postgres"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SHOW listen_addresses")
+                .fetch_one(&owner)
+                .await
+                .unwrap(),
+            ""
+        );
+        let admin = fulling_auth::Auth::new(owner.clone(), "local-test", "local-api").unwrap();
+        let set = |enabled| admin.future_documents("tenant_a", "writer", "default", enabled);
+        let query = |token: &str, id: &Value| {
+            call(token, "search", "").json(&json!({"query":"Synthetic","resource_ids":[id]}))
+        };
+        let mut created: Vec<(String, Value, String)> = vec![];
+        let existing = format!("{}.pdf", Uuid::new_v4());
+        for i in 0..5 {
+            if i == 1 {
+                set(true).await.unwrap();
+            }
+            let name = match i {
+                0 | 1 => existing.clone(),
+                4 => created[0].0.clone(),
+                _ => format!("{}.pdf", Uuid::new_v4()),
+            };
+            let k = Uuid::new_v4().to_string();
+            let job = expect(named(&name, &pdf, &k), 202).await;
+            assert_eq!(job["id"], expect(named(&name, &pdf, &k), 202).await["id"]);
+            let published = wait(job).await;
+            assert_eq!(published["state"], "succeeded");
+            let id = &published["resource_id"];
+            let hits = expect(query(writer, id), 200).await;
+            if matches!(i, 0 | 1 | 4) {
+                assert_eq!(hits["items"], json!([]));
+                if i == 4 {
+                    assert_eq!(id, &created[0].1);
+                }
+                continue;
+            }
+            let evidence = hits["items"][0]["evidence_id"].as_str().unwrap();
+            assert_eq!(
+                expect(call(writer, "getEvidence", evidence), 200).await["locator"]["page"],
+                1
+            );
+            assert_eq!(expect(query(reader, id), 200).await["items"], json!([]));
+            expect(call(other, "getEvidence", evidence), 404).await;
+            created.push((name, id.clone(), evidence.to_owned()));
+        }
+        let (_, id, evidence) = &created[1];
+        set(false).await.unwrap();
+        expect(call(writer, "getEvidence", evidence), 404).await;
+        assert_eq!(
+            expect(search(writer), 200).await["items"][0]["evidence_id"],
+            ev
+        );
+        set(true).await.unwrap();
+        assert_eq!(expect(query(writer, id), 200).await["items"], json!([]));
+        let third = format!("{}.pdf", Uuid::new_v4());
+        let job = wait(expect(named(&third, &pdf, &third), 202).await).await;
+        let resource = &job["resource_id"];
+        let hits = expect(query(writer, resource), 200).await;
+        let denied = hits["items"][0]["evidence_id"].as_str().unwrap();
+        admin
+            .seed(
+                "tenant_a",
+                &fulling_auth::Policy {
+                    principal_id: "writer".into(),
+                    resource_id: resource.as_str().unwrap().into(),
+                    action: fulling_auth::Action::Read,
+                    effect: fulling_auth::Effect::Deny,
+                    columns: None,
+                    predicate: None,
+                    expires_at: None,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            expect(query(writer, resource), 200).await["items"],
+            json!([])
+        );
+        expect(call(writer, "getEvidence", denied), 404).await;
+        let counts:(i64,i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM auth_original_version),
+            (SELECT count(*) FROM auth_audit WHERE operation='FutureGrant' AND octet_length(resource_hash)=32),
+            (SELECT count(*) FROM auth_audit WHERE operation='FutureRevoke'), (SELECT count(*) FROM auth_audit WHERE operation='RecordOrigin' AND octet_length(resource_hash)=32)").fetch_one(&owner).await.unwrap();
+        assert_eq!(counts, (3, 2, 1, 3));
         return;
     }
     let table = |k: &str| {

@@ -212,6 +212,47 @@ impl Context<'_> {
         };
         let r = jobs::enqueue(tx, &g, key, body.as_bytes(), jobs::Tier::Batch, json!(s)).await?;
         if r.fresh {
+            if s.kind == "document" {
+                // The unique key arbitrates concurrent submissions, even without a grant.
+                // Pre-migration jobs (including pending ones) reserve their names too.
+                let eligible = !self.who.delegated()
+                    && match self
+                        .auth
+                        .check(
+                            tx,
+                            self.who,
+                            self.request,
+                            Operation::Queue,
+                            &Access::full(&s.domain, Action::Read),
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(_) => true,
+                        Err(auth::Error::Forbidden) => false,
+                        Err(e) => return Err(e.into()),
+                    };
+                let recorded=sqlx::query_scalar::<_,bool>("INSERT INTO auth_origin(tenant_id,resource_id,job,generation)
+                    SELECT $1,$2,$3,(SELECT generation FROM auth_future WHERE tenant_id=$1
+                    AND domain_id=$4 AND principal_id=$5 AND revoked_at IS NULL AND $6)
+                    WHERE NOT EXISTS(SELECT FROM fj_jobs WHERE tenant=$1 AND id<>$3 AND input->>'resource'=$2)
+                    AND NOT EXISTS(SELECT FROM fi_versions WHERE tenant=$1 AND resource=$2)
+                    ON CONFLICT DO NOTHING RETURNING generation IS NOT NULL")
+                    .bind(tenant).bind(&s.resource).bind(&r.id).bind(&s.domain).bind(self.who.principal())
+                    .bind(eligible).fetch_optional(&mut **tx).await?;
+                if recorded == Some(true) {
+                    auth::audit(
+                        tx,
+                        Some(self.who),
+                        self.request,
+                        Operation::RecordOrigin,
+                        Some((&s.resource, Action::Read)),
+                        None,
+                        None,
+                    )
+                    .await?;
+                }
+            }
             sqlx::query("INSERT INTO fi_inputs VALUES($1,$2,$3)")
                 .bind(tenant)
                 .bind(&r.id)

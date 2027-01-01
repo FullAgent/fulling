@@ -278,26 +278,35 @@ impl Service<'_> {
         input.resource_ids.dedup();
         let mut checked = BTreeMap::<String, Version>::new();
         let mut visible = Vec::new();
+        let mut publications = vec![];
         for resource in input.resource_ids {
-            if !self.can_read(tx, &resource, &mut checked).await? {
-                continue;
-            }
             // Pin the publication through final authorization and commit.
-            let domain: Option<(String, Option<String>)> = sqlx::query_as(
-                "select domain_id,connection_id from search_heads where tenant_id=$1
+            let domain: Option<(String, Option<String>, i64)> = sqlx::query_as(
+                "select domain_id,connection_id,version from search_heads where tenant_id=$1
                  and resource_id=$2 and active for share",
             )
             .bind(tenant)
             .bind(&resource)
             .fetch_optional(&mut **tx)
             .await?;
-            if let Some((domain, connection)) = domain {
+            if let Some((domain, connection, version)) = domain {
                 if let Some(conn) = connection {
                     if !self.can_read(tx, &conn, &mut checked).await? {
                         continue;
                     }
                 }
                 if self.can_read(tx, &domain, &mut checked).await? {
+                    let mut access = Access::full(&resource, Action::Read);
+                    access.publication = Some((&domain, version));
+                    match self
+                        .auth
+                        .check(tx, self.who, self.request, Operation::Query, &access, None)
+                        .await
+                    {
+                        Ok(v) => publications.push((resource.clone(), domain, version, v)),
+                        Err(Error::Forbidden) => continue,
+                        Err(e) => return Err(e),
+                    }
                     visible.push(resource);
                 }
             }
@@ -314,6 +323,20 @@ impl Service<'_> {
             .bind(i64::from(offset))
             .fetch_all(&mut **tx)
             .await?;
+        for (resource, domain, version, v) in publications {
+            let mut access = Access::full(&resource, Action::Read);
+            access.publication = Some((&domain, version));
+            self.auth
+                .check(
+                    tx,
+                    self.who,
+                    self.request,
+                    Operation::Page,
+                    &access,
+                    Some(&v),
+                )
+                .await?;
+        }
         for (key, v) in checked {
             self.auth
                 .check(

@@ -40,7 +40,7 @@ curl --retry 5 --retry-connrefused --cacert "$SSL_CERT_FILE" -fsS "$FULLING_PUBL
 ```
 
 The test CA lasts one day. Only the process trusts its public certificate.
-The fixture initializes migrations twice and checks all eight versions.
+The fixture initializes migrations twice and checks all nine versions.
 It creates separate owner, HTTP and worker roles. Runtime receives no
 schema privileges beyond usage. The worker uses the Rust queue to publish a
 five-row incomplete dataset ds with one evidence reference ev to source doc,
@@ -104,7 +104,7 @@ Point FULLING_TEST_DATABASE_URL at this database as api213 and run
 ## Deployment boundary (cloud untested)
 
 Use fulling_api::backend::migrate as migration owner with a protected
-search path. The embedded sqlx migrations use 206001, 207001, 209001, 210001, 211, 212001, 225001 and 235001.
+search path. The embedded sqlx migrations use 206001, 207001, 209001, 210001, 211, 212001, 225001, 235001 and 236001.
 Provision a separate login without ownership, inherited owner rights,
 superuser, schema creation, role creation, database creation or BYPASSRLS.
 Use [auth grants](../fulling-auth/runtime.sql) including auth_chain, then
@@ -201,3 +201,37 @@ resolution, structured analysis or table import is included.
 Run `sh crates/fulling-api/tests/p1.sh --mvp` from the repository root with
 Rust 1.96, PostgreSQL 16 tools, curl and OpenSSL. This uses loopback TLS
 on 19685, a private PostgreSQL socket and temporary local test objects.
+
+### Optional future document reads
+
+Disabled by default. Stop old writers, apply backend::migrate as owner
+(includes auth migration 236001), then apply the new SELECT grants in
+fulling-auth/runtime.sql and the two INSERT grants in fulling-api/runtime.sql.
+Keep the origin ledger and historical jobs and versions through upgrades.
+Runtime cannot update the ledger or configure grants. No new service, image
+dependency or HTTP operation is required.
+
+After provisioning a direct principal and domain with normal Read and Write,
+use an Auth instance on the trusted owner pool in bootstrap code:
+
+```rust
+admin.future_documents("tenant_a", "writer", "default", true).await?;
+// Later, disable this generation and all reads derived from it.
+admin.future_documents("tenant_a", "writer", "default", false).await?;
+```
+
+Only fresh PDF names submitted directly by that principal while enabled
+qualify. The first committed submission reserves the ID even on failure.
+Only its own version 1 can qualify, and only for search and evidence while
+active, with current domain Read and no applicable deny. Delegated chains
+need ordinary grants. A replacement, retry or re-enable cannot renew a
+binding. Ordinary policies remain independent. The feature does not grant
+write, manage, catalog or plan access.
+
+Run the MVP fixture above with FULLING_TEST_MVP_PORT set to a free loopback
+port. It generates two random names after one grant, then exercises a new
+generation and explicit denial. Before cleanup it checks three original
+versions and auth_audit counts (FutureGrant 2, FutureRevoke 1, RecordOrigin 3).
+Resource hashes identify domains for administration and documents for origins.
+Join auth_origin with auth_future by tenant_id and generation and with
+auth_original_version by tenant_id, resource_id and job to inspect provenance.
