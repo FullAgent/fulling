@@ -8,7 +8,9 @@ use axum::{
     routing::{delete, get, post},
 };
 use fulling_auth::{self as auth, Action, Auth, Command, Identity, Operation, Tx};
+use fulling_ingest as fi;
 use fulling_jobs as jobs;
+use fulling_plans as plans;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -48,16 +50,22 @@ impl From<jobs::Error> for Failure {
 pub async fn migrate(pool: &PgPool) -> auth::Result<()> {
     let mut jobs = sqlx::migrate!("../fulling-jobs/migrations");
     let mut http = sqlx::migrate!();
-    for m in [&mut jobs, &mut http] {
+    let mut ingest = sqlx::migrate!("../fulling-ingest/migrations");
+    for m in [&mut jobs, &mut http, &mut ingest] {
         m.set_ignore_missing(true);
         m.run(pool).await.map_err(|_| auth::Error::Storage)?;
     }
-    auth::migrate(pool).await
+    auth::migrate(pool).await?;
+    fulling_search::migrate(pool).await?;
+    fulling_plans::migrate(pool)
+        .await
+        .map_err(|_| auth::Error::Storage)
 }
 #[derive(Clone)]
 pub struct Backend {
     pool: PgPool,
     auth: Auth,
+    tenants: Vec<String>,
 }
 impl Authorizer for Backend {
     async fn verify(&self, token: &str, id: Uuid) -> Result<Access> {
@@ -101,6 +109,83 @@ impl Authorizer for Backend {
                     Err(e) => return Err(e.into()),
                 }
             }
+        }
+        if self.tenants.iter().any(|t| t == who.tenant()) {
+            let domains: Vec<String> =
+                sqlx::query_scalar("SELECT domain FROM fi_domains WHERE tenant=$1")
+                    .bind(who.tenant())
+                    .fetch_all(&mut *tx)
+                    .await?;
+            for d in domains {
+                let mut can_read = false;
+                for action in [Action::Read, Action::Write] {
+                    match self
+                        .auth
+                        .check(
+                            &mut tx,
+                            &who,
+                            id,
+                            Operation::Query,
+                            &auth::Access::full(&d, action),
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(v) => {
+                            revision
+                                .update(serde_json::to_vec(&v).map_err(|_| Failure::Unavailable)?);
+                            if action == Action::Read {
+                                can_read = true;
+                                operations.extend(
+                                    [
+                                        "listResources",
+                                        "getResource",
+                                        "listReviews",
+                                        "search",
+                                        "getEvidence",
+                                        "createPlan",
+                                        "getPlan",
+                                        "runPlan",
+                                    ]
+                                    .map(String::from),
+                                );
+                            } else {
+                                operations.extend(
+                                    ["uploadDocument", "getJob", "cancelJob"].map(String::from),
+                                );
+                                if can_read {
+                                    operations.insert("resolveReview".into());
+                                }
+                                let connections:Vec<String>=sqlx::query_scalar("SELECT DISTINCT connection_id FROM fi_sources WHERE tenant=$1 AND domain=$2").bind(who.tenant()).bind(&d).fetch_all(&mut *tx).await?;
+                                for conn in connections {
+                                    if self
+                                        .auth
+                                        .check(
+                                            &mut tx,
+                                            &who,
+                                            id,
+                                            Operation::Query,
+                                            &auth::Access::full(&conn, Action::Read),
+                                            None,
+                                        )
+                                        .await
+                                        .is_ok()
+                                    {
+                                        operations.insert("registerTable".into());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(auth::Error::Forbidden) => (),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+        }
+        if operations.contains("getPlan") && purpose(&self.auth, &mut tx, &who, id).await?.is_some()
+        {
+            operations.insert("approvePlan".into());
         }
         tx.commit().await?;
         Ok(Access {
@@ -185,7 +270,16 @@ impl Backend {
     ) -> std::result::Result<Self, &'static str> {
         let auth = Auth::new(pool.clone(), issuer, audience)
             .map_err(|_| "Invalid authentication settings")?;
-        Ok(Self { pool, auth })
+        Ok(Self {
+            pool,
+            auth,
+            tenants: vec![],
+        })
+    }
+    pub fn with_ingestion(mut self, w: fi::Worker) -> Self {
+        self.tenants = w.tenants.clone();
+        w.start(self.pool.clone(), self.auth.clone());
+        self
     }
     pub fn app(self, base: &str) -> std::result::Result<Router, &'static str> {
         let handler = |op, cancel| {
@@ -258,7 +352,7 @@ impl Backend {
                 .await
             }
         };
-        let routes = vec![
+        let mut routes = vec![
             ("getJob", get(handler(Operation::Query, false))),
             ("cancelJob", post(handler(Operation::Query, true))),
             ("listRows", get(handler(Operation::Page, false))),
@@ -272,6 +366,57 @@ impl Backend {
                 delete(handler(Operation::DeletePolicy, false)),
             ),
         ];
+        if !self.tenants.is_empty() {
+            for op in [
+                "search",
+                "getEvidence",
+                "createPlan",
+                "getPlan",
+                "approvePlan",
+                "runPlan",
+                "uploadDocument",
+                "registerTable",
+                "getResource",
+                "listResources",
+                "listReviews",
+                "resolveReview",
+            ] {
+                let db = self.clone();
+                let handler = move |Extension(a): Extension<Access>,
+                                    Extension(request): Extension<Uuid>,
+                                    path: std::result::Result<
+                    Path<String>,
+                    axum::extract::rejection::PathRejection,
+                >,
+                                    req: Request| async move {
+                    db.ingest(
+                        a.identity.ok_or(Failure::Invalid)?,
+                        request,
+                        op,
+                        path.ok().map(|p| p.0).unwrap_or_default(),
+                        req,
+                    )
+                    .await
+                };
+                routes.push((
+                    op,
+                    if matches!(
+                        op,
+                        "search"
+                            | "createPlan"
+                            | "approvePlan"
+                            | "runPlan"
+                            | "uploadDocument"
+                            | "registerTable"
+                            | "resolveReview"
+                    ) {
+                        post(handler).layer(axum::extract::DefaultBodyLimit::max(fi::LIMIT + 65536))
+                    } else {
+                        get(handler)
+                    },
+                ));
+            }
+        }
         router(base, self, routes)
     }
     async fn run(&self, c: Call) -> Result<Response> {
@@ -388,6 +533,68 @@ impl Backend {
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(Failure::Missing)?;
+        if !rows && input["worker"] == "ingest" {
+            let ctx = fi::Context {
+                auth: &self.auth,
+                who: w,
+                request: c.request,
+            };
+            let v = ctx
+                .poll(tx, &c.id, input, &saved, c.cancel.then_some(c.key.as_str()))
+                .await?;
+            return Ok((
+                if c.cancel {
+                    StatusCode::ACCEPTED
+                } else {
+                    StatusCode::OK
+                },
+                Json(v),
+            )
+                .into_response());
+        }
+        if input["worker"] == "plans" {
+            let plan = input["plan_id"].as_str().ok_or(Failure::Forbidden)?;
+            let svc = plans::Service {
+                auth: &self.auth,
+                request: c.request,
+            };
+            let v = if rows {
+                if c.id != format!("ds_{version}") {
+                    return Err(Failure::Forbidden);
+                }
+                svc.rows(
+                    tx,
+                    w,
+                    plan,
+                    &version,
+                    c.page.cursor.as_deref(),
+                    c.page.limit,
+                )
+                .await?
+            } else {
+                let job = svc.release_job(tx, w, plan, &version).await?;
+                if c.cancel {
+                    let grant = jobs::Grant {
+                        tenant: w.tenant(),
+                        actor: w.principal(),
+                        generation: &saved,
+                        action: jobs::Action::Cancel(&version),
+                    };
+                    jobs::cancel(tx, &grant, &version, &c.key, &c.body).await?
+                } else {
+                    job
+                }
+            };
+            return Ok((
+                if c.cancel {
+                    StatusCode::ACCEPTED
+                } else {
+                    StatusCode::OK
+                },
+                Json(v),
+            )
+                .into_response());
+        }
         let manifest: Manifest = serde_json::from_value(input).map_err(|_| Failure::Forbidden)?;
         if rows && manifest.dataset != c.id {
             return Err(Failure::Forbidden);
@@ -454,5 +661,299 @@ impl Backend {
             Json(result),
         )
             .into_response())
+    }
+}
+
+impl From<fi::Error> for Failure {
+    fn from(e: fi::Error) -> Self {
+        match e {
+            fi::Error::Plan(e) => e.into(),
+            fi::Error::Auth(e) => e.into(),
+            fi::Error::Jobs(e) => e.into(),
+            fi::Error::Conflict => Self::Conflict,
+            fi::Error::Missing => Self::Missing,
+            fi::Error::Invalid => Self::Argument,
+            _ => Self::Unavailable,
+        }
+    }
+}
+impl Backend {
+    async fn ingest(
+        &self,
+        who: Identity,
+        request: Uuid,
+        op: &str,
+        id: String,
+        req: Request,
+    ) -> Result<Response> {
+        let c = fi::Context {
+            who: &who,
+            request,
+            auth: &self.auth,
+        };
+        let post = req.method() == axum::http::Method::POST;
+        let key = if post && op != "search" {
+            let mut keys = req.headers().get_all("idempotency-key").iter();
+            let k = keys
+                .next()
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty() && s.len() <= 512)
+                .ok_or(Failure::Argument)?
+                .to_owned();
+            if keys.next().is_some() {
+                return Err(Failure::Argument);
+            }
+            k
+        } else {
+            String::new()
+        };
+        if (!matches!(op, "listResources" | "listReviews")) && req.uri().query().is_some() {
+            return Err(Failure::Argument);
+        }
+        let p = Query::<fi::Page>::try_from_uri(req.uri())
+            .map_err(|_| Failure::Argument)?
+            .0;
+        let mut input = None;
+        let mut body = vec![];
+        if op == "uploadDocument" {
+            use axum::extract::{FromRequest, Multipart};
+            let mut form = Multipart::from_request(req, &())
+                .await
+                .map_err(|_| Failure::Argument)?;
+            let (mut name, mut domain, mut file) = (None, None, None);
+            while let Some(field) = form.next_field().await.map_err(multipart_error)? {
+                match field.name() {
+                    Some("name") if name.is_none() => {
+                        name = Some(field.text().await.map_err(|_| Failure::Argument)?)
+                    }
+                    Some("domain_id") if domain.is_none() => {
+                        domain = Some(field.text().await.map_err(|_| Failure::Argument)?)
+                    }
+                    Some("file") if file.is_none() => {
+                        file = Some(field.bytes().await.map_err(multipart_error)?.to_vec())
+                    }
+                    _ => return Err(Failure::Argument),
+                }
+            }
+            if file.as_ref().is_some_and(|b| b.len() > fi::LIMIT) {
+                return Err(Failure::TooLarge);
+            }
+            input = Some(fi::Input::Pdf(
+                name.ok_or(Failure::Argument)?,
+                domain,
+                file.ok_or(Failure::Argument)?,
+            ));
+        } else if post {
+            if req
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(';').next())
+                != Some("application/json")
+            {
+                return Err(Failure::Argument);
+            }
+            body = axum::body::to_bytes(req.into_body(), 16384)
+                .await
+                .map_err(|_| Failure::Argument)?
+                .to_vec();
+            if op == "registerTable" {
+                input = Some(fi::Input::Table(
+                    serde_json::from_slice(&body).map_err(|_| Failure::Argument)?,
+                ));
+            }
+        }
+        if matches!(op, "search" | "getEvidence") {
+            let service = fulling_search::Service {
+                pool: &self.pool,
+                auth: &self.auth,
+                who: &who,
+                request,
+            };
+            let map = |e| {
+                if e == auth::Error::Forbidden {
+                    Failure::Missing
+                } else {
+                    Failure::from(e)
+                }
+            };
+            return if op == "search" {
+                Ok(Json(service.search(parse(&body)?).await.map_err(map)?).into_response())
+            } else {
+                Ok(Json(service.get_evidence(&id).await.map_err(map)?).into_response())
+            };
+        }
+        let mut tx = jobs::begin(&self.pool, who.tenant()).await?;
+        let status = if input.is_some() || op == "runPlan" {
+            StatusCode::ACCEPTED
+        } else if matches!(op, "createPlan" | "approvePlan") {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        };
+        let svc = plans::Service {
+            auth: &self.auth,
+            request,
+        };
+        let result: std::result::Result<Value, fi::Error> = async {
+            if let Some(i) = input {
+                c.submit(&mut tx, &key, i).await
+            } else {
+                match op {
+                    "createPlan" => {
+                        #[derive(Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct RequestBody {
+                            intent: String,
+                            resource_ids: Vec<String>,
+                        }
+                        let req: RequestBody = parse(&body)?;
+                        let resource_ids = match req.resource_ids.as_slice() {
+                            [doc] => [doc.clone(), doc.clone()],
+                            [a, b] if a != b => [a.clone(), b.clone()],
+                            _ => return Err(fi::Error::Invalid),
+                        };
+                        let input = plans::PlanRequest {
+                            intent: req.intent,
+                            resource_ids,
+                        };
+                        c.prepare(&mut tx, &input.resource_ids).await?;
+                        svc.create_plan(&mut tx, &who, &key, &input)
+                            .await
+                            .map_err(fi::Error::Plan)
+                    }
+                    "getPlan" => svc
+                        .get_plan(&mut tx, &who, &id)
+                        .await
+                        .map_err(fi::Error::Plan),
+                    "approvePlan" => {
+                        let purpose = purpose(&self.auth, &mut tx, &who, request)
+                            .await?
+                            .ok_or(auth::Error::Forbidden)?;
+                        svc.approve_plan(&mut tx, &who, &key, &parse(&body)?, purpose)
+                            .await
+                            .map_err(fi::Error::Plan)
+                    }
+                    "runPlan" => {
+                        let input: plans::Run = parse(&body)?;
+                        let reg = svc
+                            .run_plan(&mut tx, &who, &key, &input)
+                            .await
+                            .map_err(fi::Error::Plan)?;
+                        svc.release_job(&mut tx, &who, &input.plan_id, &reg.id)
+                            .await
+                            .map_err(fi::Error::Plan)
+                    }
+                    "resolveReview" => c.resolve(&mut tx, &id, &key, &body).await,
+                    "getResource" => c.snapshot(&mut tx, &id, None).await.map(|s| s.resource),
+                    _ => c.list(&mut tx, p, op == "listReviews").await,
+                }
+            }
+        }
+        .await;
+        match result {
+            Ok(v) => {
+                tx.commit().await?;
+                Ok((status, Json(v)).into_response())
+            }
+            Err(e) => {
+                tx.rollback().await?;
+                let mut audit = jobs::begin(&self.pool, who.tenant()).await?;
+                let reason = match &e {
+                    fi::Error::Auth(a) => *a,
+                    fi::Error::Plan(
+                        plans::Error::TargetChanged
+                        | plans::Error::Conflict
+                        | plans::Error::Expired,
+                    ) => auth::Error::Stale,
+                    fi::Error::Plan(plans::Error::Denied) => auth::Error::Forbidden,
+                    fi::Error::Db(_) | fi::Error::Storage => auth::Error::Storage,
+                    _ => auth::Error::Invalid,
+                };
+                auth::audit(
+                    &mut audit,
+                    Some(&who),
+                    request,
+                    if post {
+                        Operation::Queue
+                    } else {
+                        Operation::Query
+                    },
+                    None,
+                    None,
+                    Some(&reason),
+                )
+                .await?;
+                audit.commit().await?;
+                Err(e.into())
+            }
+        }
+    }
+}
+fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> std::result::Result<T, fi::Error> {
+    serde_json::from_slice(bytes).map_err(|_| fi::Error::Invalid)
+}
+impl From<plans::Error> for Failure {
+    fn from(e: plans::Error) -> Self {
+        match e {
+            plans::Error::Invalid => Self::Argument,
+            plans::Error::Budget => Self::Budget,
+            plans::Error::Unresolved => Self::Unresolved,
+            plans::Error::IdempotencyConflict => Self::Conflict,
+            plans::Error::TargetChanged => Self::Cas,
+            plans::Error::Conflict => Self::Stale,
+            plans::Error::Expired => Self::Stale,
+            plans::Error::Denied => Self::Forbidden,
+            _ => Self::Unavailable,
+        }
+    }
+}
+async fn purpose(
+    auth: &Auth,
+    tx: &mut Tx<'_>,
+    who: &Identity,
+    request: Uuid,
+) -> auth::Result<Option<plans::Purpose>> {
+    if who.delegated()
+        || !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM fp_people WHERE tenant=$1 AND credential=$2)",
+        )
+        .bind(who.tenant())
+        .bind(who.credential())
+        .fetch_one(&mut **tx)
+        .await?
+    {
+        return Ok(None);
+    }
+    let mut selected = None;
+    for (r, p) in [
+        ("plans.cost", plans::Purpose::Cost),
+        ("plans.write", plans::Purpose::Write),
+    ] {
+        match auth
+            .check(
+                tx,
+                who,
+                request,
+                Operation::Query,
+                &auth::Access::full(r, Action::Manage),
+                None,
+            )
+            .await
+        {
+            Ok(_) if selected.is_some() => return Ok(None),
+            Ok(_) => selected = Some(p),
+            Err(auth::Error::Forbidden) => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(selected)
+}
+
+fn multipart_error(e: axum::extract::multipart::MultipartError) -> Failure {
+    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        Failure::TooLarge
+    } else {
+        Failure::Argument
     }
 }

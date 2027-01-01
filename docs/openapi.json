@@ -803,6 +803,25 @@
               }
             }
           },
+          "409": {
+            "description": "Inspect code before recovery. Do not retry automatically.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Error" },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "code": { "enum": ["CAS_CONFLICT", "PLAN_STALE", "IDEMPOTENCY_CONFLICT"] },
+                        "retryable": { "enum": [false] }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
           "default": {
             "description": "Request failed",
             "content": {
@@ -2277,7 +2296,7 @@
       "400,422": "Correct input, new key",
       "401": "Renew same identity and rediscover",
       "403,404": "Stop and discard inaccessible data",
-      "409": "Reconcile idempotency conflict without resubmission, refresh on CAS or revision conflict, replan stale inputs.",
+      "409": "Inspect code. Never blindly change keys. IDEMPOTENCY_CONFLICT: reconcile and replay only original key and body. CAS_CONFLICT: reload target, preview and approve anew. PLAN_STALE: check existing job before replanning and renewing approvals. REVISION_CONFLICT: refresh current revision.",
       "410": "Restart pagination without prior pages",
       "413": "Check max_upload_bytes",
       "429,503,timeout": "Retry-After seconds or exponential jitter, max five retries. Resume polling by job id. Replay identical mutations with original key within 24h only, then reconcile.",

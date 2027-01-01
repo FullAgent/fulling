@@ -34,6 +34,11 @@ pub enum Failure {
     Argument,
     Conflict,
     Expired,
+    TooLarge,
+    Unresolved,
+    Stale,
+    Cas,
+    Budget,
 }
 pub trait Authorizer: Send + Sync + 'static {
     fn verify(
@@ -56,6 +61,23 @@ async fn diagnostics(mut req: Request, next: Next) -> Response {
     let mut r = next.run(req).await;
     if let Some(f) = r.extensions().get::<Failure>() {
         let (status, code, message) = match f {
+            Failure::TooLarge => (413, "FILE_TOO_LARGE", "Check the upload limit."),
+            Failure::Unresolved => (
+                422,
+                "UNRESOLVED_PLAN",
+                "Review outstanding fields and resubmit a supported plan.",
+            ),
+            Failure::Cas => (
+                409,
+                "CAS_CONFLICT",
+                "Read the latest target, preview a new plan and obtain fresh approval.",
+            ),
+            Failure::Stale => (
+                409,
+                "PLAN_STALE",
+                "Check the original job first. For new work, preview current sources and renew required approvals.",
+            ),
+            Failure::Budget => (403, "BUDGET_EXCEEDED", "Check the workspace budget."),
             Failure::Invalid => (401, "UNAUTHENTICATED", "Supply a valid Bearer token."),
             Failure::Forbidden => (403, "FORBIDDEN", "Check current access and rediscover."),
             Failure::Unavailable => (503, "UNAVAILABLE", "Retry after a delay."),
@@ -65,7 +87,7 @@ async fn diagnostics(mut req: Request, next: Next) -> Response {
             Failure::Conflict => (
                 409,
                 "IDEMPOTENCY_CONFLICT",
-                "Use the original request content.",
+                "Check the original operation. Replay only its original key and body.",
             ),
             Failure::Expired => (410, "CURSOR_EXPIRED", "Discard pages and rediscover."),
         };
@@ -149,7 +171,7 @@ fn spec_for(mut doc: Value, access: &Access) -> Value {
     let example = &mut doc["paths"]["/capabilities"]["get"]["responses"]["200"]["content"]["application/json"]
         ["example"];
     example["operations"] = json!(ids);
-    example["max_upload_bytes"] = 0.into();
+    example["max_upload_bytes"] = upload_limit(&ids).into();
     let mut refs = BTreeSet::new();
     fn collect(v: &Value, refs: &mut BTreeSet<String>) {
         match v {
@@ -203,7 +225,7 @@ pub fn router(
     let mut app = Router::new();
     let mut enabled = BTreeSet::new();
     for (id, handler) in handlers {
-        if CORE.contains(&id) || id == "uploadDocument" || !enabled.insert(id.to_owned()) {
+        if CORE.contains(&id) || !enabled.insert(id.to_owned()) {
             return Err("Invalid or disabled operation");
         }
         let path = doc["paths"]
@@ -242,7 +264,7 @@ pub fn router(
     let version = doc["info"]["version"].clone();
     let capabilities = move |axum::Extension(a): axum::Extension<Access>| async move {
         Json(json!({"workspace_id":a.tenant,"operations":a.operations,
-                   "max_upload_bytes":0,"version":version}))
+                   "max_upload_bytes":upload_limit(&a.operations),"version":version}))
     };
     let specification =
         move |axum::Extension(a): axum::Extension<Access>| async move { Json(spec_for(doc, &a)) };
@@ -321,4 +343,12 @@ pub async fn tls(
     axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
         .await
         .map_err(|_| "Invalid TLS configuration")
+}
+
+fn upload_limit(ids: &BTreeSet<String>) -> usize {
+    if ids.contains("uploadDocument") {
+        fulling_ingest::LIMIT
+    } else {
+        0
+    }
 }

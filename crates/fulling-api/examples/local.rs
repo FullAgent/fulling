@@ -20,7 +20,11 @@ async fn main() {
     assert!(dir.is_absolute() && dir.metadata().unwrap().permissions().mode() & 0o077 == 0);
     let options = PgConnectOptions::new()
         .socket(&dir)
-        .port(55213)
+        .port(if cfg!(feature = "offline") {
+            55211
+        } else {
+            55213
+        })
         .username("owner")
         .database("postgres");
     let owner = PgPool::connect_with(options.clone()).await.unwrap();
@@ -40,11 +44,13 @@ async fn main() {
             .fetch_one(&owner)
             .await
             .unwrap(),
-        3
+        6
     );
     let grants = include_str!("../../fulling-auth/runtime.sql");
     for sql in [
         grants.split("-- Only required").next().unwrap(),
+        include_str!("../../fulling-plans/runtime.sql"),
+        include_str!("../../fulling-search/runtime.sql"),
         include_str!("../runtime.sql"),
         include_str!("../../fulling-jobs/tests/runtime.sql"),
         &grants.replace("fulling_runtime", "fj_runtime"),
@@ -53,8 +59,79 @@ async fn main() {
     }
     let issuer = env::var("FULLING_ISSUER").unwrap();
     let audience = env::var("FULLING_AUDIENCE").unwrap();
-    let admin = Auth::new(owner, &issuer, &audience).unwrap();
+    let admin = Auth::new(owner.clone(), &issuer, &audience).unwrap();
     let users = support::fixtures(&admin, "ds").await.unwrap();
+    #[cfg(feature = "offline")]
+    for tenant in ["tenant_a", "tenant_b"] {
+        let mut tx = jobs::begin(&owner, tenant).await.unwrap();
+        sqlx::query("INSERT INTO fi_domains VALUES($1,'default')")
+            .bind(tenant)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO fi_sources VALUES($1,'default','crm','public','customers',1,$2)")
+            .bind(tenant)
+            .bind(json!([{"id":"a","customer_id":"c1","region":"north"},{"id":"b","customer_id":"c2","region":null}]))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO fp_people(tenant,credential) VALUES($1,$2)")
+            .bind(tenant)
+            .bind(users[&(tenant, "manager")].id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        use sha2::{Digest, Sha256};
+        let rid = |v: serde_json::Value| format!("{:x}", Sha256::digest(v.to_string()));
+        let doc = rid(json!([
+            tenant,
+            "default",
+            "renewal.pdf",
+            "/documents",
+            null
+        ]));
+        let table = rid(json!([
+            tenant,
+            "default",
+            "customers",
+            "/tables",
+            ["crm", "public", "customers"]
+        ]));
+        for (principal_id, resource_id, action) in [
+            ("reader", "default", Action::Read),
+            ("writer", "default", Action::Read),
+            ("writer", "default", Action::Write),
+            ("writer", "crm", Action::Read),
+            ("manager", "crm", Action::Read),
+            ("manager", "default", Action::Read),
+            ("manager", "plans.write", Action::Manage),
+            ("manager", &doc, Action::Read),
+            ("manager", &doc, Action::Write),
+            ("manager", &table, Action::Read),
+            ("writer", &doc, Action::Read),
+            ("writer", &doc, Action::Write),
+            ("writer", &table, Action::Read),
+            ("writer", &table, Action::Write),
+        ] {
+            admin
+                .seed(
+                    tenant,
+                    &Policy {
+                        principal_id: principal_id.into(),
+                        resource_id: resource_id.into(),
+                        action,
+                        effect: Effect::Allow,
+                        columns: None,
+                        predicate: None,
+                        expires_at: None,
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+    }
     let worker = PgPool::connect_with(options.username("fj_runtime"))
         .await
         .unwrap();
