@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod health;
 use axum::{
     Json, Router,
     extract::Request,

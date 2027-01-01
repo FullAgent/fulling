@@ -2,7 +2,7 @@
 
 This implements discovery, policy creation, lookup and deletion, job polling,
 owner cancellation and authorized result pages. See the [API contract](../../docs/api-reference.md).
-Only discovery is anonymous. The server does no DDL. There are no test
+Discovery and the two operational probes are anonymous. The server does no DDL. There are no test
 routes or default credentials. Optional [server inference](../../docs/api-reference.md#gateway) requires explicit configuration. Append `--gateway` to the offline script to exercise the local mock. For the full P1 and P2 path
 run `sh crates/fulling-api/tests/p1.sh` from the repository root. See
 [ingestion, search and plans](../fulling-ingest/README.md) for prerequisites,
@@ -235,3 +235,89 @@ versions and auth_audit counts (FutureGrant 2, FutureRevoke 1, RecordOrigin 3).
 Resource hashes identify domains for administration and documents for origins.
 Join auth_origin with auth_future by tenant_id and generation and with
 auth_original_version by tenant_id, resource_id and job to inspect provenance.
+
+## Operational probes and release evidence
+
+Use the same TLS listener and trusted CA as the API. Keep the probes internal.
+Anonymous GET requests to the following root paths bypass the business router.
+They are absent from capabilities and OpenAPI, even when the API is mounted
+under a custom prefix. Discovery stays at the configured HTTPS directory.
+
+| Path | Response |
+| --- | --- |
+| `/livez` | 200 whenever the process can respond. No dependency calls. |
+| `/readyz` | 200 after runtime identity, selected grants and zero-row reads of key tables pass. 503 on any failure or a two-second deadline. |
+
+Both return empty bodies and only one application header, `X-Fulling-Revision`.
+The probes become reachable after existing startup checks and listener binding.
+A database failure during startup can therefore mean no listener. Readiness
+checks the effective role, schema creation, database CREATE/TEMP, membership,
+selected ledger privileges and core reads. Use a dedicated restricted role.
+A shared database with default PUBLIC TEMP rights can fail readiness. The
+probe does not audit every grant or check object storage, model access, job
+progress or evidence quality. Verify upload, completion, search and evidence
+separately with an authorized identity. MVP still requires explicit
+`FULLING_API_PROFILE=mvp` and its normal document ingestion settings.
+
+### Build from a reviewed commit
+
+Use a clean full checkout and Rust 1.96. Compare HEAD against the independently
+approved full commit first. From the repository root run
+
+```sh
+set -eu
+context=$(sh scripts/release-context.sh)
+cd "$context"
+cat REVISION
+FULLING_BUILD_REVISION="$(cat REVISION)" cargo build --locked --offline --release -p fulling-api --bins
+```
+
+The script exports tracked regular Git blobs for Cargo, Rust, migrations and
+the contract. It skips local configuration, fixtures, examples and build output.
+Use an approved dependency cache and a clean build environment. Check the
+exported file list before packaging. In a Linux builder run the same Cargo
+command in the exported directory. Copy only the service executable and public
+CA bundle into the runtime image. Keep the comparator on the operator host.
+Record the exact revision, target and resulting platform manifest separately.
+A change to the build input requires a new artifact. A previous image digest
+cannot identify a patched build. The final digest cannot be embedded in the
+binary that determines it.
+
+Cargo captures `FULLING_BUILD_REVISION` at compile time. A missing value, an
+all-zero value or anything other than 40 lowercase hexadecimal digits produces
+`unknown`. Runtime settings cannot override the header. This is a build claim,
+not proof that an approved source or artifact is running.
+
+### Offline comparison
+
+Collect two independent JSON files. Each is one object with exactly these
+fields, no duplicates. This synthetic example is for format testing only.
+
+```json
+{"schema_version":1,"revision":"1234567890abcdef1234567890abcdef12345678","platform":"linux/amd64","manifest_digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+```
+
+* Release evidence comes from the reviewed commit and the selected OCI image
+  manifest for the release platform. Verify the descriptor size and SHA256
+  against the manifest bytes and confirm OS/architecture from its config.
+* Runtime evidence comes from the probe header, actual platform and resolved
+  running image manifest for **one instance at the same time**. Pin that
+  instance when probing. Never copy missing values from the release file.
+  A tag, local archive checksum, image configuration ID or multi-platform
+  index digest is insufficient. If the runtime cannot supply the platform
+  manifest, leave the evidence incomplete.
+
+Run `target/release/compare-release release.json running.json` offline. It
+prints only a verdict and never prints the input or a diagnostic path.
+Records are limited to 16 KiB each. The first release targets linux/amd64.
+linux/arm64 is also recognized for platform comparison. Digest values require
+`sha256:` and exactly 64 lowercase hex digits, excluding all zeros.
+
+| Output | Exit | Meaning |
+| --- | --- | --- |
+| match | 0 | Both records are valid and equal. |
+| mismatch | 1 | Both are valid but revision, platform or digest differs. |
+| unknown | 2 | Missing, unreadable, malformed, unsupported or incomplete evidence. |
+
+The comparator cannot infer a digest's object type from its text, establish
+record provenance, authenticate a process or certify business readiness.

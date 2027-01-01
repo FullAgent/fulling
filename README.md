@@ -2,7 +2,8 @@
 
 **An API-first, AI-native data service for documents and relational data.**
 
-[API Reference (中文)](docs/api-reference.md) · [OpenAPI contract](docs/openapi.json)
+[API Reference (中文)](docs/api-reference.md) · [OpenAPI contract](docs/openapi.json) ·
+[Health probes and offline release checks](crates/fulling-api/README.md#operational-probes-and-release-evidence)
 
 Bring your own agent client. Use the HTTP API to retrieve evidence for your
 own model or delegate an analysis to Fulling. The server owns access checks,
